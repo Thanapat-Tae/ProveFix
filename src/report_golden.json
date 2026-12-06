@@ -112,7 +112,7 @@
   "verification": {
     "differential": "evidence",
     "integrity": "not_performed",
-    "integrity_verified": false
+    "integrity_checked": false
   },
   "warnings": []
 }

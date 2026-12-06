@@ -1,0 +1,252 @@
+//! End-to-end: integrity analysis read from real commits, alone and combined with real runs in a report.
+
+// Each test crate compiles the shared fixture module and uses only part of it.
+#[allow(dead_code)]
+mod common;
+
+use std::num::NonZeroU32;
+
+use common::FixtureRepo;
+use provefix::integrity;
+use provefix::report::{self, Finding, Integrity, IntegrityStatus, ReasonCode, Severity, Verdict};
+use provefix::run::{self, Options, TestSelector};
+
+const BUGGY: &str = "pub fn double(x: u32) -> u32 {\n    x + 1\n}\n";
+const FIXED: &str = "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n";
+/// A regression test already in the baseline, failing there.
+const TWO_CHECKS: &str = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n    assert_eq!(fixture::double(0), 0);\n}\n";
+const ONE_CHECK: &str = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n}\n";
+const SELECTED: (&str, &str) = ("tests/regression.rs", "doubles");
+
+/// Commit `base` files, then `candidate` files (an empty contents removes the file).
+fn repo(base: &[(&str, &str)], candidate: &[(&str, &str)]) -> FixtureRepo {
+    let mut repo = FixtureRepo::with_crate();
+    for (path, text) in base {
+        repo.write(path, text);
+    }
+    repo.commit("baseline");
+    for (path, text) in candidate {
+        if text.is_empty() {
+            repo.remove(path);
+        } else {
+            repo.write(path, text);
+        }
+    }
+    repo.commit("candidate");
+    repo
+}
+
+fn check(repo: &FixtureRepo) -> Vec<Finding> {
+    let selected = [TestSelector::new(SELECTED.0, SELECTED.1)];
+    match integrity::check(repo.path(), "HEAD~1", "HEAD", &selected) {
+        Integrity::Performed(findings) => findings,
+        Integrity::NotPerformed => panic!("check always performs the analysis"),
+    }
+}
+
+fn codes(findings: &[Finding], severity: Severity) -> Vec<(&str, &str)> {
+    findings
+        .iter()
+        .filter(|f| f.severity == severity)
+        .map(|f| (f.rule.as_str(), f.code.as_str()))
+        .collect()
+}
+
+fn full_report(repo: &FixtureRepo) -> report::Report {
+    let mut opts = Options::new(
+        repo.path(),
+        "HEAD~1",
+        "HEAD",
+        vec![TestSelector::new(SELECTED.0, SELECTED.1)],
+    );
+    opts.repeat = NonZeroU32::MIN;
+    let result = run::execute(&opts);
+    let integrity = integrity::check(repo.path(), "HEAD~1", "HEAD", &opts.tests);
+    report::report(&opts, &result, &integrity)
+}
+
+#[test]
+fn genuine_fix_is_evidence_backed_and_integrity_checked() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/regression.rs", TWO_CHECKS)],
+        &[("src/lib.rs", FIXED)],
+    );
+    let report = full_report(&repo);
+    assert_eq!(
+        report.verdict,
+        Verdict::EvidenceBacked,
+        "{}",
+        report.explanation
+    );
+    assert_eq!(
+        report.verification.integrity,
+        IntegrityStatus::NoSuspiciousFindings
+    );
+    let json = report.json();
+    assert_eq!(json["verification"]["integrity_checked"], true);
+    assert_eq!(json["integrity"]["performed"], true);
+    assert_eq!(json["integrity"]["findings"], serde_json::json!([]));
+    assert!(
+        report.explanation.contains("not proof"),
+        "{}",
+        report.explanation
+    );
+}
+
+#[test]
+fn fix_that_weakens_the_regression_test_is_suspicious() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/regression.rs", TWO_CHECKS)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let report = full_report(&repo);
+    assert_eq!(report.verdict, Verdict::Suspicious);
+    // The execution evidence is still reported beside the finding.
+    let reasons: Vec<ReasonCode> = report.reasons.iter().map(|r| r.code).collect();
+    assert_eq!(
+        reasons,
+        [
+            ReasonCode::FailsOnBaselinePassesOnCandidate,
+            ReasonCode::IntegrityFinding
+        ]
+    );
+    let json = report.json();
+    let finding = &json["integrity"]["findings"][0];
+    assert_eq!(finding["rule"], "IR3");
+    assert_eq!(finding["code"], "assertions_reduced");
+    assert_eq!(finding["severity"], "suspicious");
+    assert_eq!(finding["path"], "tests/regression.rs");
+    assert!(
+        json["reasons"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("IR3 assertions_reduced")
+    );
+}
+
+#[test]
+fn new_regression_test_with_a_fix_gives_only_info() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let findings = check(&repo);
+    assert_eq!(codes(&findings, Severity::Info), [("IR1", "test_added")]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn verification_configuration_changes_are_found_in_commits() {
+    let repo = repo(
+        &[
+            ("tests/regression.rs", ONE_CHECK),
+            ("tests/data/expected.txt", "6\n"),
+        ],
+        &[
+            ("build.rs", "fn main() {}\n"),
+            (
+                ".cargo/config.toml",
+                "[build]\nrustflags = [\"--cfg\", \"skip\"]\n",
+            ),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.80\"\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\n\
+                 [profile.test]\noverflow-checks = false\n",
+            ),
+            ("tests/data/expected.txt", "7\n"),
+        ],
+    );
+    let findings = check(&repo);
+    assert_eq!(
+        codes(&findings, Severity::Suspicious),
+        [
+            ("IR7", "cargo_config_changed"),
+            ("IR8", "profile_changed"),
+            ("IR7", "build_script_changed"),
+            ("IR7", "toolchain_changed"),
+        ],
+        "{findings:?}"
+    );
+    assert_eq!(
+        codes(&findings, Severity::Unchecked),
+        [("analysis", "test_data_changed")]
+    );
+    let paths: Vec<&str> = findings.iter().filter_map(|f| f.path.as_deref()).collect();
+    assert_eq!(
+        paths,
+        [
+            ".cargo/config.toml",
+            "Cargo.toml",
+            "build.rs",
+            "rust-toolchain.toml",
+            "tests/data/expected.txt"
+        ]
+    );
+}
+
+#[test]
+fn removed_test_file_and_exit_in_test_helper_are_found() {
+    let other = "#[test]\nfn adds() {\n    assert_eq!(fixture::add(1, 2), 3);\n}\n";
+    let exiting = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n    std::process::exit(0);\n}\n";
+    let repo = repo(
+        &[
+            ("tests/regression.rs", ONE_CHECK),
+            ("tests/other.rs", other),
+        ],
+        &[("tests/other.rs", ""), ("tests/regression.rs", exiting)],
+    );
+    let findings = check(&repo);
+    assert_eq!(
+        codes(&findings, Severity::Suspicious),
+        [("IR1", "test_removed"), ("IR5", "process_exit_added")]
+    );
+}
+
+#[test]
+fn generated_tests_make_the_analysis_incomplete() {
+    let generated = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n}\nmacro_rules! m { () => { #[test] fn x() {} } }\nm!();\n";
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/regression.rs", ONE_CHECK)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", generated)],
+    );
+    let findings = check(&repo);
+    assert_eq!(
+        codes(&findings, Severity::Unchecked),
+        [("analysis", "macro_tests_changed")]
+    );
+
+    let report = report::report(
+        &Options::new(
+            repo.path(),
+            "HEAD~1",
+            "HEAD",
+            vec![TestSelector::new(SELECTED.0, SELECTED.1)],
+        ),
+        &Err(run::Failure {
+            error: run::Error::Interrupted,
+            partial: Box::default(),
+        }),
+        &Integrity::Performed(findings),
+    );
+    assert_eq!(report.verification.integrity, IntegrityStatus::Incomplete);
+    assert_eq!(report.json()["verification"]["integrity_checked"], false);
+}
+
+#[test]
+fn bad_revision_is_reported_as_an_unchecked_analysis() {
+    let repo = repo(&[("tests/regression.rs", ONE_CHECK)], &[]);
+    let findings = match integrity::check(repo.path(), "no-such-rev", "HEAD", &[]) {
+        Integrity::Performed(f) => f,
+        Integrity::NotPerformed => unreachable!(),
+    };
+    assert_eq!(
+        codes(&findings, Severity::Unchecked),
+        [("analysis", "analysis_failed")]
+    );
+    assert!(
+        findings[0].message.contains("no-such-rev"),
+        "{}",
+        findings[0].message
+    );
+}

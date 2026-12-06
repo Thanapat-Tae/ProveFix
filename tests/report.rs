@@ -93,7 +93,7 @@ fn fixed_regression_is_evidence_backed() {
     assert!(json["execution"]["timings_ms"]["total"].as_u64().unwrap() > 0);
     assert_eq!(json["integrity"]["performed"], false);
     assert_eq!(json["verification"]["differential"], "evidence");
-    assert_eq!(json["verification"]["integrity_verified"], false);
+    assert_eq!(json["verification"]["integrity_checked"], false);
     assert!(report.explanation.contains("NOT verified"));
     assert_eq!(json["cleanup"]["status"], "complete");
     assert_eq!(json["warnings"], serde_json::json!([]));

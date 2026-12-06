@@ -73,6 +73,8 @@ pub enum ReasonCode {
     TestsTampered,
     // Suspicious.
     IntegrityFinding,
+    // Inconclusive: part of the integrity analysis could not be done.
+    IntegrityIncomplete,
     // Failed.
     CandidateCompileError,
     CandidateTestFailed,
@@ -111,6 +113,7 @@ impl ReasonCode {
             Interrupted => "interrupted",
             TestsTampered => "tests_tampered",
             IntegrityFinding => "integrity_finding",
+            IntegrityIncomplete => "integrity_incomplete",
             CandidateCompileError => "candidate_compile_error",
             CandidateTestFailed => "candidate_test_failed",
             BaselineCompileError => "baseline_compile_error",
@@ -174,10 +177,14 @@ impl Reason {
     }
 }
 
-/// How serious an integrity finding is. Only `Suspicious` affects the verdict.
+/// How serious an integrity finding is. `Info` never affects the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
+    /// A change worth knowing about that is not a sign of weakening by itself.
     Info,
+    /// Part of the change could not be analyzed, so the analysis is incomplete there.
+    Unchecked,
+    /// Heuristic evidence that verification may have been weakened; not proof.
     Suspicious,
 }
 
@@ -185,14 +192,17 @@ impl Severity {
     pub fn as_str(self) -> &'static str {
         match self {
             Severity::Info => "info",
+            Severity::Unchecked => "unchecked",
             Severity::Suspicious => "suspicious",
         }
     }
 }
 
-/// One integrity finding. Produced by the `integrity` step (Step 4); this module only reports them.
+/// One integrity finding, produced by [`crate::integrity::check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
+    /// The integrity rule that produced it, e.g. `IR3`, or `analysis` for coverage gaps.
+    pub rule: String,
     /// Stable machine-readable code, e.g. `assertion_removed`.
     pub code: String,
     pub severity: Severity,
@@ -235,8 +245,11 @@ impl Differential {
 pub enum IntegrityStatus {
     /// No integrity analysis ran: the tests' integrity is **not** verified.
     NotPerformed,
-    /// The analysis ran and reported nothing of severity `suspicious`.
+    /// The analysis covered the whole change and reported nothing of severity `suspicious`.
+    /// This is a heuristic result, not proof that the tests are intact.
     NoSuspiciousFindings,
+    /// Part of the change could not be analyzed and nothing suspicious was found elsewhere.
+    Incomplete,
     SuspiciousFindings,
 }
 
@@ -245,6 +258,7 @@ impl IntegrityStatus {
         match self {
             IntegrityStatus::NotPerformed => "not_performed",
             IntegrityStatus::NoSuspiciousFindings => "no_suspicious_findings",
+            IntegrityStatus::Incomplete => "incomplete",
             IntegrityStatus::SuspiciousFindings => "suspicious_findings",
         }
     }
@@ -337,6 +351,11 @@ pub fn report(
             {
                 IntegrityStatus::SuspiciousFindings
             }
+            Integrity::Performed(findings)
+                if findings.iter().any(|f| f.severity == Severity::Unchecked) =>
+            {
+                IntegrityStatus::Incomplete
+            }
             Integrity::Performed(_) => IntegrityStatus::NoSuspiciousFindings,
         },
     };
@@ -379,11 +398,16 @@ pub fn report(
     }
 }
 
-/// True if the execution reasons, ignoring integrity findings, are all differential evidence.
+/// True if the execution reasons, ignoring integrity reasons, are all differential evidence.
 fn differential_evidence(reasons: &[Reason]) -> bool {
     let execution: Vec<&Reason> = reasons
         .iter()
-        .filter(|r| r.code != ReasonCode::IntegrityFinding)
+        .filter(|r| {
+            !matches!(
+                r.code,
+                ReasonCode::IntegrityFinding | ReasonCode::IntegrityIncomplete
+            )
+        })
         .collect();
     !execution.is_empty()
         && execution
@@ -402,6 +426,10 @@ fn explain(
         Verdict::EvidenceBacked => "Every selected test failed on the baseline and passed on the candidate. \
             This is differential evidence for these tests only, not proof that the change is correct."
             .to_owned(),
+        Verdict::Inconclusive if verification.differential == Differential::Evidence => {
+            "Every selected test failed on the baseline and passed on the candidate, but the integrity analysis             could not cover the whole change; see `reasons`."
+                .to_owned()
+        }
         Verdict::Inconclusive => {
             "The run produced no differential evidence for at least one selected test; see `reasons`.".to_owned()
         }
@@ -430,9 +458,12 @@ fn explain(
             " Test integrity was NOT verified: weakened or manipulated tests would produce the same result.",
         ),
         IntegrityStatus::NotPerformed => text.push_str(" Test integrity was not verified."),
-        IntegrityStatus::NoSuspiciousFindings => {
-            text.push_str(" Integrity analysis reported no suspicious changes to the tests.")
-        }
+        IntegrityStatus::NoSuspiciousFindings => text.push_str(
+            " Integrity heuristics found no suspicious changes to the tests; this is not proof that the tests are intact.",
+        ),
+        IntegrityStatus::Incomplete => text.push_str(
+            " Integrity analysis was incomplete: parts of the change could not be checked (see `integrity`).",
+        ),
         IntegrityStatus::SuspiciousFindings => {}
     }
     if cleanup_incomplete {
@@ -524,14 +555,15 @@ pub fn assess(
         )));
     }
     if let Integrity::Performed(findings) = integrity {
-        for finding in findings
-            .iter()
-            .filter(|f| f.severity == Severity::Suspicious)
-        {
-            reasons.push(
-                Reason::new(IntegrityFinding)
-                    .detail(format!("{}: {}", finding.code, finding.message)),
-            );
+        for finding in findings.iter().filter(|f| f.severity != Severity::Info) {
+            let code = match finding.severity {
+                Severity::Suspicious => IntegrityFinding,
+                _ => IntegrityIncomplete,
+            };
+            reasons.push(Reason::new(code).detail(format!(
+                "{} {}: {}",
+                finding.rule, finding.code, finding.message
+            )));
         }
     }
     reasons
@@ -608,8 +640,13 @@ fn limitations(integrity: &Integrity) -> Vec<&'static str> {
         "Worktrees and offline Cargo are not a security sandbox: build scripts, procedural macros and tests from the candidate ran with the user's rights and could have forged results.",
         "Tamper detection covers only the overlaid tests/ tree.",
     ];
-    if *integrity == Integrity::NotPerformed {
-        list.push("Integrity checks for weakened or manipulated tests were not performed.");
+    match integrity {
+        Integrity::NotPerformed => {
+            list.push("Integrity checks for weakened or manipulated tests were not performed.")
+        }
+        Integrity::Performed(_) => list.push(
+            "Integrity findings are syntactic heuristics over the test sources: they are evidence to review, not proof of manipulation, and finding nothing is not proof the tests are intact.",
+        ),
     }
     list
 }
@@ -649,7 +686,12 @@ fn to_json(parts: &Parts) -> Value {
         "verification": {
             "differential": verification.differential.as_str(),
             "integrity": verification.integrity.as_str(),
-            "integrity_verified": verification.integrity != IntegrityStatus::NotPerformed,
+            // The analysis ran and covered the whole change. Says nothing about what it found.
+            "integrity_checked": matches!(
+                integrity,
+                Integrity::Performed(findings)
+                    if findings.iter().all(|f| f.severity != Severity::Unchecked)
+            ),
         },
         "warnings": warnings.iter().map(|w| json!({
             "code": w.code.as_str(),
@@ -693,6 +735,7 @@ fn selector_json(selector: &TestSelector) -> Value {
 
 fn finding_json(finding: &Finding) -> Value {
     json!({
+        "rule": finding.rule,
         "code": finding.code,
         "severity": finding.severity.as_str(),
         "path": finding.path,
@@ -963,6 +1006,7 @@ mod tests {
 
     fn finding(severity: Severity) -> Finding {
         Finding {
+            rule: "IR3".to_owned(),
             code: "assertion_removed".to_owned(),
             severity,
             path: Some("tests/regression.rs".to_owned()),
@@ -1278,7 +1322,8 @@ mod tests {
         );
         let json = report.json();
         assert_eq!(json["verification"]["integrity"], "not_performed");
-        assert_eq!(json["verification"]["integrity_verified"], false);
+        assert_eq!(json["verification"]["integrity_checked"], false);
+        assert!(json["verification"].get("integrity_verified").is_none());
         assert!(
             report
                 .explanation
@@ -1298,8 +1343,14 @@ mod tests {
             checked.verification.integrity,
             IntegrityStatus::NoSuspiciousFindings
         );
-        assert_eq!(checked.json()["verification"]["integrity_verified"], true);
+        assert_eq!(checked.json()["verification"]["integrity_checked"], true);
         assert!(!checked.explanation.contains("NOT verified"));
+        assert!(checked.explanation.contains("not proof"));
+        assert!(
+            checked.json()["limitations"]
+                .to_string()
+                .contains("heuristics")
+        );
 
         // Suspicious findings do not erase the differential result; both are stated.
         let flagged = super::report(
@@ -1313,6 +1364,59 @@ mod tests {
             flagged.verification.integrity,
             IntegrityStatus::SuspiciousFindings
         );
+    }
+
+    #[test]
+    fn unchecked_findings_make_evidence_inconclusive_and_integrity_unchecked() {
+        let incomplete = Integrity::Performed(vec![
+            finding(Severity::Info),
+            Finding {
+                rule: "analysis".to_owned(),
+                code: "parse_failed".to_owned(),
+                severity: Severity::Unchecked,
+                path: Some("tests/regression.rs".to_owned()),
+                message: "could not be parsed".to_owned(),
+            },
+        ]);
+        let report = report(&options(1), &Ok(evidence()), &incomplete);
+        assert_eq!(report.verdict, Verdict::Inconclusive);
+        assert_eq!(
+            report.verification,
+            Verification {
+                differential: Differential::Evidence,
+                integrity: IntegrityStatus::Incomplete,
+            }
+        );
+        assert_eq!(
+            report.reasons.iter().map(|r| r.code).collect::<Vec<_>>(),
+            [FailsOnBaselinePassesOnCandidate, IntegrityIncomplete]
+        );
+        let json = report.json();
+        assert_eq!(json["verification"]["integrity"], "incomplete");
+        assert_eq!(json["verification"]["integrity_checked"], false);
+        assert_eq!(json["reasons"][1]["level"], "inconclusive");
+        assert_eq!(json["integrity"]["findings"][1]["severity"], "unchecked");
+        assert_eq!(json["integrity"]["findings"][1]["rule"], "analysis");
+        assert!(
+            report.explanation.contains("could not cover"),
+            "{}",
+            report.explanation
+        );
+        assert!(report.explanation.contains("incomplete"));
+
+        // A suspicious finding still wins, but the analysis is still reported as not fully checked.
+        let mut both = match incomplete {
+            Integrity::Performed(f) => f,
+            Integrity::NotPerformed => unreachable!(),
+        };
+        both.push(finding(Severity::Suspicious));
+        let flagged = super::report(&options(1), &Ok(evidence()), &Integrity::Performed(both));
+        assert_eq!(flagged.verdict, Verdict::Suspicious);
+        assert_eq!(
+            flagged.verification.integrity,
+            IntegrityStatus::SuspiciousFindings
+        );
+        assert_eq!(flagged.json()["verification"]["integrity_checked"], false);
     }
 
     #[test]

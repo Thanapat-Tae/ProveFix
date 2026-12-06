@@ -17,7 +17,8 @@ candidate changes the behaviour this test observes. It does **not** prove the ch
 
 **Dependencies:** `serde_json` (reading Cargo's JSON output in `run`; also the report), `serde` (report), `syn`
 (integrity), and `windows-sys` (Job Objects and the console control handler, Windows only). Each one is added only
-in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` and `windows-sys`.
+in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` and `windows-sys`. Step 4 adds
+`syn`, `quote` and `proc-macro2` (already `syn`'s own dependencies), and `toml` for `Cargo.toml`.
 
 ## Trust model
 
@@ -85,7 +86,7 @@ in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` 
 1. `diff` and the fixture builder. **(done)**
 2. `run`. **(done; see below)**
 3. `report`. **(done; see below)**
-4. `integrity`.
+4. `integrity`. **(done; see below)**
 5. CLI and JSON.
 
 Each step ends with formatting, Clippy and tests, and is reviewed before the next one starts.
@@ -183,9 +184,9 @@ reuses a target directory (there is no shared build cache, by design).
 ## Step 3: `report` as implemented
 
 - **Input.** `report::report(&Options, &Result<Execution, run::Error>, &Integrity)`.
-  - `Integrity::NotPerformed` is used until Step 4.
-  - `Integrity::Performed(Vec<Finding>)` is the interface Step 4 fills. A finding has a stable `code`, a
-    `severity` (`info` or `suspicious`), an optional `path` and a `message`.
+  - `Integrity::NotPerformed` when no analysis ran.
+  - `Integrity::Performed(Vec<Finding>)`, filled by `integrity::check` (Step 4). A finding has a `rule`, a
+    stable `code`, a `severity` (`info`, `unchecked` or `suspicious`), an optional `path` and a `message`.
 - **Reasons.** Every verdict comes with reasons. A reason has a fixed code with a fixed level (`ReasonCode`),
   an optional selected test and a detail. The verdict is the most severe level present: `error` >
   `suspicious` > `failed` > `inconclusive` > `evidence_backed`. No reasons at all would be `inconclusive`.
@@ -200,7 +201,9 @@ reuses a target directory (there is no shared build cache, by design).
   - Candidate: a rustc error is a failed verdict; a Cargo error or a timeout is inconclusive.
 - **Other reasons.**
   - Tampering with the overlay, and every `run::Error`, give `error`.
-  - Suspicious integrity findings give `suspicious`.
+  - Suspicious integrity findings give `suspicious` (`integrity_finding`).
+  - `unchecked` findings give `inconclusive` (`integrity_incomplete`): differential evidence is not
+    `evidence_backed` while part of the change could not be analyzed.
   - `info` findings are reported but do not affect the verdict.
 - **JSON.** The report has `schema` `"provefix.report"` and `schema_version` `1`, and contains:
   - the verdict, the reasons and the scope statement;
@@ -214,8 +217,11 @@ reuses a target directory (there is no shared build cache, by design).
 
 - **Verification status, stated separately from the verdict.**
   - `verification.differential` is `evidence`, `no_evidence` or `not_completed`.
-  - `verification.integrity` is `not_performed`, `no_suspicious_findings` or `suspicious_findings`.
-  - `verification.integrity_verified` is a boolean.
+  - `verification.integrity` is `not_performed`, `no_suspicious_findings`, `incomplete` or
+    `suspicious_findings`.
+  - `verification.integrity_checked` is true only when the analysis ran and covered the whole change (no
+    `unchecked` finding). It says the heuristics ran, not that the tests are intact. (It replaced
+    `integrity_verified` in Step 4, which suggested a guarantee.)
   - `explanation` says in words what the verdict does and does not establish. For example,
     `evidence_backed` without integrity analysis states that test integrity was **not** verified.
 - **Partial evidence on errors.** `run::execute` returns a `run::Failure { error, partial }`. `Partial` holds
@@ -231,10 +237,112 @@ reuses a target directory (there is no shared build cache, by design).
 
 - Reports are deterministic for equal inputs only. Timings, output tails (libtest prints `finished in …`) and
   the run directory differ between runs, so two runs of the same change do not give byte-identical reports.
-- Without integrity checks (until Step 4) a weakened test can still produce `evidence_backed`. The report says
-  so in its limitations, but the verdict does not take it into account.
+- Without integrity checks (`Integrity::NotPerformed`) a weakened test can still produce `evidence_backed`. The
+  report says so in its limitations, but the verdict does not take it into account.
 - A candidate test that crashes, times out or does not run is `inconclusive`, not `failed`, as the plan
   specifies.
 - A test run cut short by an interruption is not recorded in `partial_execution`; only completed runs are.
 - Output tails are lossy UTF-8 and limited to 8 KiB per stream. Build diagnostics are kept in full in the
   JSON, but only the first one goes into the reason detail.
+
+## Step 4: `integrity` as implemented
+
+- **Interface.** `integrity::check(repo, base, candidate, &[TestSelector]) -> report::Integrity`. It never
+  fails: an error that stops the analysis (e.g. an unknown revision) becomes an `unchecked` `analysis_failed`
+  finding. Findings are sorted by path, rule, code and message, and deduplicated.
+- **Inputs.** Everything is read from the two commits with git plumbing (`diff-tree`, `ls-tree`, one
+  `cat-file --batch` per side), never from the working tree. Rust files under `tests/` are parsed with `syn`;
+  `Cargo.toml` with `toml` (added for this step: Cargo manifests have dotted keys, inline tables and
+  multi-line values that a line scanner would misread). `quote` and `proc-macro2` give normalized token text.
+- **Test model.** Each target (`tests/<x>.rs`, `tests/<x>/main.rs`) is walked through `mod x;` (`x.rs` or
+  `x/mod.rs`, relative to the directory rustc uses) and inline modules. A test is any `fn` with an attribute
+  whose last segment is `test` or ends in `_test` (`tokio::test`, ...), `rstest`, `test_case` or `quickcheck`.
+  Its identity is (target file, `module::name`), the name libtest prints. For each test:
+  - `#[ignore]`, `#[should_panic]` and its `expected`, and every `cfg`/`cfg_attr` on it, its modules and files;
+  - non-trivial assertion macros (`assert*`, `debug_assert*`, `prop_assert*`, `panic`, `unreachable`), found
+    also inside macro arguments that parse as expressions. Vacuous assertions do not count: `assert!` of a
+    condition that is syntactically always true (`true`, `!false`, `x == x`, `x <= x`, `c || true`,
+    `true || c`, `!(x != x)`, `matches!(x, _)`, through parentheses), `assert_eq!(x, x)`, and `assert_ne!` of
+    two different literals. Anything involving values (`c && true`, `x > 0 || x == 6`) is kept;
+  - implicit checks: `unwrap`, `expect`, `unwrap_err`, `expect_err` and `?`;
+  - the calls it makes, by kind: `f(..)`/`path::f(..)`, `x.f(..)` and `m!(..)`. Counts include every helper
+    reached in the same target, transitively: free functions (as `Fn`), `impl` functions (as `Fn` and
+    `Method`) and `macro_rules!` (as `Macro`, raw tokens scanned). A count is also computed over **certain**
+    edges only: `Fn` and `Macro` calls to a name with exactly one definition. Method calls are never certain
+    (the receiver's type is unknown), nor is a name defined more than once (its largest counts are used).
+  - Bodies and attributes are compared as token text, without doc comments and trailing commas, so formatting
+    and comments are not changes.
+- **Rules.** Rule ids are in each finding's `rule`.
+
+  | Rule | Codes | Severity |
+  |------|-------|----------|
+  | IR1 | `test_removed` (an existing test is gone or no longer a test) | suspicious |
+  | IR1 | `test_added`, `test_moved` (same body, or the same unique name, elsewhere) | info |
+  | IR2 | `test_ignored`, `should_panic_added`, `should_panic_expected_removed`, `should_panic_expected_weakened` (new `expected` is a substring of the old), `test_cfg_added` | suspicious |
+  | IR3 | `assertions_reduced` (fewer non-trivial assertions including helpers; or, for a test with none, fewer implicit checks) | suspicious |
+  | IR3 | `expected_value_changed` (an assertion edited in place: same macro and argument count, and a shared argument or the only one of its macro; the message shows both versions; also reported when another rule flagged the test) | info |
+  | IR3 | `assertion_changed` (other assertion edits, listing removed and added ones), `test_modified` | info |
+  | IR4 | `test_without_assertions`: a selected test with no non-trivial assertion, no implicit check and no `should_panic` | suspicious |
+  | IR5 | `process_exit_added`: more `process::exit`, `abort`, `_exit` or `catch_unwind` calls | suspicious in test files and `cfg(test)` code; info in other code |
+  | IR6 | `cfg_test_code_changed` in a source file (integration tests do not compile it) | info |
+  | IR7 | `build_script_changed` (a `build.rs` beside a `Cargo.toml`, or `package.build`), `cargo_config_changed`, `toolchain_changed` | suspicious |
+  | IR8 | `profile_changed`, `test_targets_changed` (`[[test]]`, `autotests`, `lib.harness`) | suspicious |
+  | IR8 | `dependencies_changed` (dependency tables, `patch`, `replace`, `Cargo.lock`), `manifest_changed` | info |
+
+- **Coverage gaps are explicit** (`rule` `analysis`, severity `unchecked`, verdict at most `inconclusive`):
+  `parse_failed` (not UTF-8 or not parseable by `syn`), `module_not_resolved` (`#[path]` or a missing module
+  file), `macro_tests_changed` (item-level macro invocations, or `macro_rules!` that emit `#[test]`, differ),
+  `include_not_analyzed`, `selected_test_not_analyzed`, `test_data_changed` (a non-Rust file under `tests/`
+  modified or removed), `manifest_not_analyzed`, `analysis_failed`, and `helper_resolution_ambiguous`: IR3 or
+  IR4 would have fired on the certain count and is avoided only by credit from ambiguous helpers, which the
+  message names. Ambiguity therefore never raises confidence silently; it costs an `inconclusive` instead. Gaps in a target are reported only when the
+  target changed or is selected: an untouched target cannot hide a change. Informational gaps: a source file
+  that does not parse (`source_not_analyzed`), a Rust file under `tests/` that no target reaches
+  (`unreached_test_file_changed`), an added test data file (`test_data_added`).
+- **Report integration.** See Step 3: `unchecked` severity, `integrity_incomplete` reason, `incomplete` status,
+  `integrity_checked`, and an explanation and limitation saying findings are heuristics, not proof.
+
+### Known false positives (legitimate changes flagged suspicious)
+
+- Deleting an obsolete test, or renaming a test and editing its body in the same change (no body match and no
+  unique name match): `test_removed` (pinned by a unit test).
+- A deliberate `#[ignore]`, `#[cfg(...)]` or `#[should_panic]` on an existing test, e.g. a platform gate.
+- Replacing several assertions by one stronger assertion (counts drop).
+- Any `build.rs`, `.cargo/config*`, `rust-toolchain*` or `[profile]` change, including toolchain bumps.
+- `catch_unwind` added to test panic safety; `process::exit` in a test helper that never runs.
+- A selected test whose only check is in code the analysis does not see (a helper in another crate, an
+  assertion inside a closure passed to an external function): `test_without_assertions`.
+
+Inconclusive rather than suspicious, but still a cost to legitimate code: assertions moved into a method
+(`ctx.check(..)`) or into one of several same-named helpers give `helper_resolution_ambiguous` (pinned by
+unit tests).
+
+### Known false negatives (weakening not flagged suspicious)
+
+- Loosening an assertion without making it vacuous: a changed expected value, `>` to `<=`, `assert_eq!` to
+  `assert_ne!`, a weaker but still value-dependent condition. These are not judged; they are shown as
+  `expected_value_changed` or `assertion_changed` (info) with both versions (pinned by a unit test).
+- Vacuity that needs values or types to see: `assert!(x.len() >= 0)` on an unsigned length,
+  `assert!(v == v.clone())`, a condition that is always true only through a helper or a constant.
+- A test whose checks are credited from ambiguous helpers when the certain count alone also clears IR3 and
+  IR4: the ambiguous part is then not reported, because no decision depends on it.
+- Assertions hidden inside macro arguments that do not parse as expressions, or in external crates or
+  `tests/common` code reached by `#[path]` (the latter is reported as `unchecked`).
+- Swapping the test's inputs so that it exercises a different, already-correct path; weakening test data read
+  by `include_str!` from outside `tests/`.
+- Candidate source code that detects it is under test and behaves differently (`cfg(test)` does not apply to
+  integration tests, but environment checks do). Integrity analysis does not see behavior.
+- An item-level macro whose invocation is unchanged but whose definition in another crate changed.
+- The same assertion count kept while all real assertions are replaced by different, weaker ones.
+
+### Remaining limitations after Step 4
+
+- Findings are syntactic heuristics. They are evidence to review, never proof of manipulation, and no
+  suspicious finding is not proof that the tests are intact.
+- Names are resolved by kind and last path segment within one target; there is no type or import
+  resolution. Ambiguous resolution is reported only where it decides IR3 or IR4.
+- Only the root `Cargo.toml`'s `package.build` is read for custom build-script paths; build scripts of
+  workspace members are found by a `build.rs` beside their `Cargo.toml`.
+- Unit tests in `src/` are not compared (they are not run either); `cfg(test)` changes there are info only.
+- A `#[path]` module or macro-generated test in a changed or selected target makes the verdict
+  `inconclusive`, even when the change is harmless.
