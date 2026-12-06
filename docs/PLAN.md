@@ -15,8 +15,9 @@ candidate changes the behaviour this test observes. It does **not** prove the ch
 | `integrity` | Compare test functions between baseline and candidate, and flag weakening or manipulation. |
 | `report` | Combine execution outcomes and integrity findings into a verdict, and produce JSON. |
 
-**Dependencies:** `serde` and `serde_json` (report), `syn` (integrity), and `windows-sys` (Job Objects, Windows only).
-Each one is added only in the step that needs it. Step 1 has no dependencies.
+**Dependencies:** `serde_json` (reading Cargo's JSON output in `run`; also the report), `serde` (report), `syn`
+(integrity), and `windows-sys` (Job Objects and the console control handler, Windows only). Each one is added only
+in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` and `windows-sys`.
 
 ## Trust model
 
@@ -81,10 +82,100 @@ Each one is added only in the step that needs it. Step 1 has no dependencies.
 
 ## Steps
 
-1. `diff` and the fixture builder. **(this step)**
-2. `run`.
+1. `diff` and the fixture builder. **(done)**
+2. `run`. **(done; see below)**
 3. `report`.
 4. `integrity`.
 5. CLI and JSON.
 
 Each step ends with formatting, Clippy and tests, and is reviewed before the next one starts.
+
+## Step 2: `run` as implemented
+
+- **Validation before checkout.** The candidate's `tests/` inventory is rejected (`UnsupportedTestPath`) if any
+  entry is not a regular file (symlink, submodule), if the directory is not spelled exactly `tests`, or if a path
+  component cannot be written unambiguously on Windows:
+  - empty, `.` or `..`, control characters or `<>:"\|?*`, a trailing dot or space;
+  - a reserved device name, with or without an extension (`CON`, `NUL`, `COM1`, `LPT¹`, `CONIN$`, ...);
+  - `.git`;
+  - anything that looks like an 8.3 short name (`~` followed by a digit);
+  - combining marks and invisible format characters (zero-width characters, bidi controls, BOM);
+  - two paths, or a file and a directory, that collide after case folding. Folding upper-cases and then
+    lower-cases, so it also merges `ſ` with `s`. It deliberately over-matches; a false positive only rejects
+    the run.
+
+  Test selectors must name a file in that inventory of the form `tests/<target>.rs` or
+  `tests/<target>/main.rs`.
+- **Worktrees.** One run-unique directory under `%TEMP%\provefix` (or `$TMPDIR/provefix`). Worktrees are
+  created with `--detach --lock`, with an empty hooks directory (no `post-checkout`), `core.autocrlf=false`,
+  `core.fsmonitor=false` and `submodule.recurse=false`.
+- **Overlay.** Every root entry named `tests` in any letter case is deleted, and the candidate's blobs are
+  written byte for byte, without checkout filters or line-ending conversion. The overlay is verified:
+  - before building: a mismatch is an `Error`;
+  - after the builds and after the test runs, on both worktrees: a mismatch is recorded in
+    `Execution::tamper`, which the report step must turn into an `Error` verdict.
+- **Build.** Cargo runs from the run directory, not the worktree, so the candidate's `.cargo/config.toml` and
+  `rust-toolchain.toml` are not read. Other settings:
+  - the toolchain is pinned with `RUSTUP_TOOLCHAIN`;
+  - the build is `--offline`, with a per-side `CARGO_TARGET_DIR`;
+  - debug assertions and overflow checks are forced on through a generated `--config` file. The file sets them
+    for `profile.{dev,test}`, `profile.{dev,test}.package."*"` and every package named by `cargo metadata`,
+    so package-level overrides in the candidate's manifest cannot turn them off.
+
+  Results are `Compiled`, `CompileError` (rustc reported an error), `CargoError` (anything else, including a
+  failing build script or a missing target) or `TimedOut`.
+- **Tests.** Each selected test runs alone: `<exe> <name> --exact --test-threads=1`. The process has the
+  package directory as its working directory and `CARGO_MANIFEST_DIR` set. As with `cargo test`, the
+  dynamic-library search path (`PATH`, `LD_LIBRARY_PATH` or `DYLD_FALLBACK_LIBRARY_PATH`) is prefixed with:
+  - the executable's directory;
+  - the directories of dynamic libraries built for the tests;
+  - build-script link-search paths inside the target directory;
+  - the toolchain's `target-libdir`.
+
+  The result is classified from the exit code and libtest's final summary line: `Passed`, `Failed`,
+  `Crashed`, `TimedOut`, `NotRun` (zero tests ran, or the test is ignored) or `TargetMissing`.
+- **Interruption.** `run::install_interrupt_handler()` turns Ctrl-C, Ctrl-Break and console close (Windows), or
+  SIGINT and SIGTERM (Unix), into a flag passed as `Options::cancel`. When the flag is set, the running process
+  tree is killed, the worktrees and the run directory are removed, and `execute` returns `Error::Interrupted`.
+
+### Measured overhead (Windows 11, fixture crate with one integration test, 5 rounds, medians)
+
+| | Time |
+|---|---|
+| Native: cold `cargo test --test regression -- doubles --exact` on a checkout of each commit (2 runs) | 4.45 s |
+| ProveFix `execute`, one repeat | 5.80 s (+1.35 s, +30 %) |
+| of which: resolve, validate, 2 worktrees, overlay and hashing | 0.43 s |
+| of which: `cargo metadata` and 2 builds | 2.00 s |
+| of which: 2 test runs (first start of each new executable) | 3.03 s |
+| of which: cleanup | 0.10 s |
+
+Reproduce with `cargo test --release --test run overhead -- --ignored --nocapture`. The fixed overhead is
+dominated by worktree creation, overlay hashing and the separate `cargo metadata` call. The default of two
+repeats per test adds one more test run per side. For real projects, cold builds dominate: ProveFix never
+reuses a target directory (there is no shared build cache, by design).
+
+### Known limitations after Step 2
+
+- **Not a sandbox.** Build scripts, procedural macros and tests from the candidate run with the user's rights.
+  They can read and write anything the user can, forge libtest's summary line, or rewrite files outside the
+  overlay. Tamper detection covers only the overlaid `tests/` tree.
+- **Unix.** The Unix process-group, signal and executable-bit code is not compiled or tested in this Windows
+  environment. A descendant that calls `setsid` leaves the process group and survives. Its open pipes are then
+  abandoned after 5 s and the output is marked truncated.
+- **Interruption.**
+  - The console handler itself is exercised only manually; the tests drive `Options::cancel` directly.
+  - A console *close* on Windows allows about 5 s before the process is ended, so cleanup can be cut short.
+  - A hard kill (Task Manager, SIGKILL) leaves the run directory and locked worktree records behind. The
+    worktree records are listed by `git worktree list` with the reason `provefix run <id>`.
+- **Profiles.** `build-override` settings (build scripts and procedural macros) are not forced, and only the
+  `dev` and `test` profiles are. `RUSTFLAGS` and `CARGO_PROFILE_*` from the user's environment are trusted
+  and can still change the build.
+- **Cargo layout.** Tests are found only in the root package's `tests/`. A virtual workspace root, or test
+  targets renamed or disabled in the candidate's manifest, give `CargoError` or `TargetMissing`.
+- **Library path.** On macOS, Cargo also appends default directories (`$HOME/lib:/usr/local/lib:/usr/lib`) when
+  `DYLD_FALLBACK_LIBRARY_PATH` is unset; ProveFix does not.
+- **Paths.** Case folding approximates NTFS's table and over-matches (for example `ß` and `ss`). Names that
+  NTFS accepts but other file systems reject, beyond the listed rules, are not checked. Non-ASCII names are
+  allowed if they are precomposed.
+- **Checkout.** Source files are checked out with the repository's attributes, so filter drivers configured by
+  the user (for example Git LFS) run. Only the test files are written raw.

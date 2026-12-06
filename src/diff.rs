@@ -346,21 +346,25 @@ fn is_object_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn run_git(repo: &Path, args: &[&str]) -> Result<Output, Error> {
+/// `git -C <repo>` with variables that could redirect it to another repository removed and prompts disabled.
+pub(crate) fn git_command(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
+    cmd.arg("-C").arg(repo);
     for var in GIT_REDIRECT_ENV {
         cmd.env_remove(var);
     }
-    // `output()` drains stdout and stderr concurrently, so a chatty git cannot deadlock on a full pipe.
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(Error::Spawn)
+        .stdin(Stdio::null());
+    cmd
 }
 
-fn git_stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+fn run_git(repo: &Path, args: &[&str]) -> Result<Output, Error> {
+    // `output()` drains stdout and stderr concurrently, so a chatty git cannot deadlock on a full pipe.
+    git_command(repo).args(args).output().map_err(Error::Spawn)
+}
+
+pub(crate) fn git_stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
     let out = run_git(repo, args)?;
     if out.status.success() {
         Ok(out.stdout)
@@ -369,7 +373,7 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
     }
 }
 
-fn git_failure(args: &[&str], out: &Output) -> Error {
+pub(crate) fn git_failure(args: &[&str], out: &Output) -> Error {
     Error::Git {
         command: format!("git {}", args.join(" ")),
         code: out.status.code(),
