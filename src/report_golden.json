@@ -1,0 +1,118 @@
+{
+  "cleanup": {
+    "leftovers": [],
+    "run_root": "run-root",
+    "status": "complete"
+  },
+  "execution": {
+    "baseline": {
+      "build": {
+        "status": "compiled"
+      },
+      "build_time_ms": 1500,
+      "commit": "1111111111111111111111111111111111111111",
+      "tests": [
+        {
+          "attempts": [
+            {
+              "elapsed_ms": 7,
+              "outcome": "failed",
+              "output_truncated": false,
+              "stderr_tail": "",
+              "stdout_tail": ""
+            }
+          ],
+          "name": "t0",
+          "path": "tests/regression.rs"
+        }
+      ]
+    },
+    "candidate": {
+      "build": {
+        "status": "compiled"
+      },
+      "build_time_ms": 1500,
+      "commit": "2222222222222222222222222222222222222222",
+      "tests": [
+        {
+          "attempts": [
+            {
+              "elapsed_ms": 7,
+              "outcome": "passed",
+              "output_truncated": false,
+              "stderr_tail": "",
+              "stdout_tail": ""
+            }
+          ],
+          "name": "t0",
+          "path": "tests/regression.rs"
+        }
+      ]
+    },
+    "commits": {
+      "baseline": "1111111111111111111111111111111111111111",
+      "candidate": "2222222222222222222222222222222222222222"
+    },
+    "tamper": [],
+    "test_inventory": [
+      {
+        "mode": "100644",
+        "object": "3333333333333333333333333333333333333333",
+        "path": "tests/regression.rs"
+      }
+    ],
+    "timings_ms": {
+      "cleanup": 100,
+      "prepare": 400,
+      "total": 5000
+    },
+    "toolchain": "stable-x86_64-pc-windows-msvc"
+  },
+  "explanation": "Every selected test failed on the baseline and passed on the candidate. This is differential evidence for these tests only, not proof that the change is correct. Test integrity was NOT verified: weakened or manipulated tests would produce the same result.",
+  "integrity": {
+    "findings": [],
+    "performed": false
+  },
+  "limitations": [
+    "Differential evidence covers only the selected tests. It is not proof that the change is correct or complete.",
+    "Only the selected integration tests ran: unit tests in src/, doc tests, other test targets, other platforms and other toolchains were not run.",
+    "Worktrees and offline Cargo are not a security sandbox: build scripts, procedural macros and tests from the candidate ran with the user's rights and could have forged results.",
+    "Tamper detection covers only the overlaid tests/ tree.",
+    "Integrity checks for weakened or manipulated tests were not performed."
+  ],
+  "partial_execution": null,
+  "reasons": [
+    {
+      "code": "fails_on_baseline_passes_on_candidate",
+      "detail": null,
+      "level": "evidence_backed",
+      "test": {
+        "name": "t0",
+        "path": "tests/regression.rs"
+      }
+    }
+  ],
+  "requested": {
+    "baseline": "main~1",
+    "build_timeout_ms": 1800000,
+    "candidate": "main",
+    "repeat": 2,
+    "test_timeout_ms": 300000
+  },
+  "schema": "provefix.report",
+  "schema_version": 1,
+  "scope": "Differential evidence for the selected tests on this platform and toolchain; not proof of correctness.",
+  "selected_tests": [
+    {
+      "name": "t0",
+      "path": "tests/regression.rs"
+    }
+  ],
+  "verdict": "evidence_backed",
+  "verification": {
+    "differential": "evidence",
+    "integrity": "not_performed",
+    "integrity_verified": false
+  },
+  "warnings": []
+}

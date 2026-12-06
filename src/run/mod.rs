@@ -220,6 +220,42 @@ impl std::error::Error for Error {
     }
 }
 
+/// What a run that stopped with an error had established before it stopped. Nothing here was assessed; it
+/// is kept so a report can show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Partial {
+    pub baseline: Option<CommitId>,
+    pub candidate: Option<CommitId>,
+    /// The candidate's test inventory, once read (even if it was then rejected).
+    pub tests: Option<Inventory>,
+    pub toolchain: Option<String>,
+    /// Sides whose build finished, in run order, each with the test runs completed before the stop.
+    pub sides: Vec<(Side, SideRun)>,
+    pub tamper: Vec<Tamper>,
+    /// `None` if the run stopped before it created its directory, so there was nothing to clean up.
+    pub cleanup: Option<CleanupReport>,
+}
+
+/// A run that stopped with an error, and what it had established.
+#[derive(Debug)]
+pub struct Failure {
+    pub error: Error,
+    /// Boxed: it is large, and errors are passed around by value.
+    pub partial: Box<Partial>,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 impl From<diff::Error> for Error {
     fn from(e: diff::Error) -> Self {
         Error::Diff(e)
@@ -252,26 +288,71 @@ pub fn install_interrupt_handler() -> io::Result<Arc<AtomicBool>> {
 }
 
 /// Run the selected tests against both commits. See the module documentation.
-pub fn execute(opts: &Options) -> Result<Execution, Error> {
+pub fn execute(opts: &Options) -> Result<Execution, Failure> {
     let start = Instant::now();
+    let mut partial = Partial::default();
+    let mut workspace = None;
+    let result = run_stages(opts, start, &mut partial, &mut workspace);
+    let cleanup_start = Instant::now();
+    let cleanup = workspace.as_mut().map(worktree::Workspace::cleanup);
+    let cleanup_time = cleanup_start.elapsed();
+    let prepare = match result {
+        Ok(prepare) => prepare,
+        Err(error) => {
+            partial.cleanup = cleanup;
+            return Err(Failure {
+                error,
+                partial: Box::new(partial),
+            });
+        }
+    };
+    let mut sides = partial.sides.into_iter().map(|(_, side)| side);
+    let (Some(baseline), Some(candidate)) = (sides.next(), sides.next()) else {
+        unreachable!("a successful run built both sides");
+    };
+    Ok(Execution {
+        baseline,
+        candidate,
+        tests: partial.tests.expect("set before building"),
+        toolchain: partial.toolchain,
+        tamper: partial.tamper,
+        cleanup: cleanup.expect("a successful run created its directory"),
+        timings: Timings {
+            prepare,
+            cleanup: cleanup_time,
+            total: start.elapsed(),
+        },
+    })
+}
+
+/// Everything except cleanup. Records each result in `partial` as soon as it is known, so a failure part-way
+/// still reports it. Returns the preparation time.
+fn run_stages(
+    opts: &Options,
+    start: Instant,
+    partial: &mut Partial,
+    workspace: &mut Option<worktree::Workspace>,
+) -> Result<Duration, Error> {
     let base = diff::resolve_commit(&opts.repo, &opts.base)?;
+    partial.baseline = Some(base.clone());
     let candidate = diff::resolve_commit(&opts.repo, &opts.candidate)?;
+    partial.candidate = Some(candidate.clone());
     let tests = diff::test_inventory(&opts.repo, &candidate)?;
+    partial.tests = Some(tests.clone());
     overlay::validate(&tests)
         .map_err(|(path, reason)| Error::UnsupportedTestPath { path, reason })?;
     let targets = check_selectors(&opts.tests, &tests)?;
     let blobs = overlay::read_blobs(&opts.repo, &tests)?;
     check_cancel(opts)?;
 
-    let mut workspace = worktree::Workspace::create(&opts.repo)
-        .map_err(io_error("cannot create the run directory"))?;
-    let toolchain = trusted_toolchain(workspace.root());
+    let workspace = workspace.insert(
+        worktree::Workspace::create(&opts.repo)
+            .map_err(io_error("cannot create the run directory"))?,
+    );
+    partial.toolchain = trusted_toolchain(workspace.root());
     let mut worktrees = Vec::new();
     for (side, commit) in [(Side::Baseline, &base), (Side::Candidate, &candidate)] {
-        let name = match side {
-            Side::Baseline => "baseline",
-            Side::Candidate => "candidate",
-        };
+        let name = side_name(side);
         check_cancel(opts)?;
         let path = workspace.add(name, commit)?;
         overlay::write(&path, &blobs, &tests).map_err(io_error(format!(
@@ -286,63 +367,61 @@ pub fn execute(opts: &Options) -> Result<Execution, Error> {
     let prepare = start.elapsed();
 
     let mut built = Vec::new();
-    for (side, _, path) in &worktrees {
+    for (side, commit, path) in &worktrees {
         let target_dir = workspace
             .root()
-            .join(format!("target-{side:?}").to_lowercase());
+            .join(format!("target-{}", side_name(*side)));
         let result = cargo::build(
             path,
             workspace.root(),
             &target_dir,
             &targets,
-            toolchain.as_deref(),
+            partial.toolchain.as_deref(),
             opts.build_timeout,
             opts.cancel.as_deref(),
         )
         .map_err(io_error("cannot run cargo"))?;
+        partial.sides.push((
+            *side,
+            SideRun {
+                commit: commit.clone(),
+                build: result.build.clone(),
+                build_time: result.elapsed,
+                tests: Vec::new(),
+            },
+        ));
         built.push(result);
     }
-    let mut tamper = check_overlay(&opts.repo, &worktrees, &tests, Stage::AfterBuild);
+    partial.tamper.extend(check_overlay(
+        &opts.repo,
+        &worktrees,
+        &tests,
+        Stage::AfterBuild,
+    ));
 
-    let mut sides = Vec::new();
-    for ((_, commit, path), built) in worktrees.iter().zip(built) {
-        let mut runs = Vec::new();
-        if built.build == Build::Compiled {
-            for selector in &opts.tests {
-                runs.push(run_selector(selector, path, &built, opts)?);
-            }
+    for (i, ((_, _, path), built)) in worktrees.iter().zip(&built).enumerate() {
+        if built.build != Build::Compiled {
+            continue;
         }
-        sides.push(SideRun {
-            commit: commit.clone(),
-            build: built.build,
-            build_time: built.elapsed,
-            tests: runs,
-        });
+        for selector in &opts.tests {
+            let run = run_selector(selector, path, built, opts)?;
+            partial.sides[i].1.tests.push(run);
+        }
     }
-    tamper.extend(check_overlay(
+    partial.tamper.extend(check_overlay(
         &opts.repo,
         &worktrees,
         &tests,
         Stage::AfterTests,
     ));
+    Ok(prepare)
+}
 
-    let cleanup_start = Instant::now();
-    let cleanup = workspace.cleanup();
-    let cleanup_time = cleanup_start.elapsed();
-    let [baseline, candidate]: [SideRun; 2] = sides.try_into().expect("two sides");
-    Ok(Execution {
-        baseline,
-        candidate,
-        tests,
-        toolchain,
-        tamper,
-        cleanup,
-        timings: Timings {
-            prepare,
-            cleanup: cleanup_time,
-            total: start.elapsed(),
-        },
-    })
+fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Baseline => "baseline",
+        Side::Candidate => "candidate",
+    }
 }
 
 /// Check that each selector names a test target in the candidate inventory; returns the target names.

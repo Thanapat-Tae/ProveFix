@@ -311,7 +311,8 @@ fn interruption_kills_the_tree_and_removes_the_worktrees() {
     let start = std::time::Instant::now();
     let result = run::execute(&opts);
     watcher.join().unwrap();
-    assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+    let failure = result.expect_err("the run was interrupted");
+    assert!(matches!(failure.error, Error::Interrupted), "{failure}");
     // Far below the two-minute test timeout.
     assert!(
         start.elapsed() < Duration::from_secs(60),
@@ -320,9 +321,38 @@ fn interruption_kills_the_tree_and_removes_the_worktrees() {
     );
     assert_only_main_worktree(&case.repo);
     assert_stopped(&heartbeat);
+    // What was established before the interruption is kept: commits, inventory and both builds. The
+    // interrupted test run itself is not recorded.
+    let partial = &failure.partial;
+    assert_eq!(partial.baseline.as_ref().unwrap().as_str(), case.base);
+    assert_eq!(partial.candidate.as_ref().unwrap().as_str(), case.candidate);
+    assert!(
+        partial
+            .tests
+            .as_ref()
+            .unwrap()
+            .contains_key("tests/hang.rs")
+    );
+    let builds: Vec<(Side, &Build)> = partial.sides.iter().map(|(s, r)| (*s, &r.build)).collect();
+    assert_eq!(
+        builds,
+        [
+            (Side::Baseline, &Build::Compiled),
+            (Side::Candidate, &Build::Compiled)
+        ]
+    );
+    let cleanup = partial
+        .cleanup
+        .as_ref()
+        .expect("the run directory was cleaned up");
+    assert!(cleanup.leftovers.is_empty(), "{cleanup:?}");
+    assert!(!cleanup.run_root.exists());
 
     // A flag that is already set stops the run before anything is checked out.
-    assert!(matches!(run::execute(&opts), Err(Error::Interrupted)));
+    let failure = run::execute(&opts).expect_err("the flag is set");
+    assert!(matches!(failure.error, Error::Interrupted));
+    assert!(failure.partial.cleanup.is_none());
+    assert!(failure.partial.sides.is_empty());
     assert_only_main_worktree(&case.repo);
 }
 
@@ -586,9 +616,13 @@ fn test_in_a_directory_target() {
 
 /// Run `execute` expecting an error, and check that nothing was checked out.
 fn rejected(case: &Case, selectors: &[(&str, &str)]) -> Error {
-    let err = run::execute(&case.options(selectors)).expect_err("execution should be rejected");
+    let failure = run::execute(&case.options(selectors)).expect_err("execution should be rejected");
     assert_only_main_worktree(&case.repo);
-    err
+    assert!(
+        failure.partial.cleanup.is_none(),
+        "a run directory was created"
+    );
+    failure.error
 }
 
 fn unsupported_path(err: Error) -> String {
@@ -705,7 +739,13 @@ fn rejects_invalid_selectors_before_checkout() {
 
     let mut opts = case.options(&[("tests/regression.rs", "doubles")]);
     opts.base = "no-such-revision".into();
-    assert!(matches!(run::execute(&opts), Err(Error::Diff(_))));
+    assert!(matches!(
+        run::execute(&opts),
+        Err(run::Failure {
+            error: Error::Diff(_),
+            ..
+        })
+    ));
     assert_only_main_worktree(&case.repo);
 }
 

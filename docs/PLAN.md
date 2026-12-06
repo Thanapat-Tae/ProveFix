@@ -84,7 +84,7 @@ in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` 
 
 1. `diff` and the fixture builder. **(done)**
 2. `run`. **(done; see below)**
-3. `report`.
+3. `report`. **(done; see below)**
 4. `integrity`.
 5. CLI and JSON.
 
@@ -179,3 +179,62 @@ reuses a target directory (there is no shared build cache, by design).
   allowed if they are precomposed.
 - **Checkout.** Source files are checked out with the repository's attributes, so filter drivers configured by
   the user (for example Git LFS) run. Only the test files are written raw.
+
+## Step 3: `report` as implemented
+
+- **Input.** `report::report(&Options, &Result<Execution, run::Error>, &Integrity)`.
+  - `Integrity::NotPerformed` is used until Step 4.
+  - `Integrity::Performed(Vec<Finding>)` is the interface Step 4 fills. A finding has a stable `code`, a
+    `severity` (`info` or `suspicious`), an optional `path` and a `message`.
+- **Reasons.** Every verdict comes with reasons. A reason has a fixed code with a fixed level (`ReasonCode`),
+  an optional selected test and a detail. The verdict is the most severe level present: `error` >
+  `suspicious` > `failed` > `inconclusive` > `evidence_backed`. No reasons at all would be `inconclusive`.
+- **Per test.** Repeats must agree; otherwise the side is `*_test_flaky` (inconclusive). The pair "baseline
+  `failed`, candidate `passed`" is the only evidence. Otherwise each side reports its own unexpected result:
+  - baseline: `passed`, `crashed`, `timed_out`, `not_run` or `missing`, each inconclusive;
+  - candidate: `failed` (a failed verdict), or `crashed`, `timed_out`, `not_run` or `missing` (inconclusive).
+
+  Results therefore never average out across tests: one inconclusive test makes the whole run inconclusive.
+- **Builds.**
+  - Baseline: a rustc error, a Cargo error and a timeout are each inconclusive.
+  - Candidate: a rustc error is a failed verdict; a Cargo error or a timeout is inconclusive.
+- **Other reasons.**
+  - Tampering with the overlay, and every `run::Error`, give `error`.
+  - Suspicious integrity findings give `suspicious`.
+  - `info` findings are reported but do not affect the verdict.
+- **JSON.** The report has `schema` `"provefix.report"` and `schema_version` `1`, and contains:
+  - the verdict, the reasons and the scope statement;
+  - the requested revisions and options, and the selected tests;
+  - the execution: resolved commits, toolchain, test inventory, each side's build result and every attempt,
+    tampering, cleanup and timings. It is `null` when the harness failed;
+  - the integrity findings, and the limitations.
+
+  Objects serialize with sorted keys (`serde_json`'s default map), pretty-printed with a trailing newline. A
+  golden file (`src/report_golden.json`) pins the layout. No `serde` derive dependency was needed.
+
+- **Verification status, stated separately from the verdict.**
+  - `verification.differential` is `evidence`, `no_evidence` or `not_completed`.
+  - `verification.integrity` is `not_performed`, `no_suspicious_findings` or `suspicious_findings`.
+  - `verification.integrity_verified` is a boolean.
+  - `explanation` says in words what the verdict does and does not establish. For example,
+    `evidence_backed` without integrity analysis states that test integrity was **not** verified.
+- **Partial evidence on errors.** `run::execute` returns a `run::Failure { error, partial }`. `Partial` holds
+  whatever had been established before the error: resolved commits, the test inventory, the toolchain, each
+  side whose build finished with the test runs completed so far, tampering, and the cleanup report. The
+  report shows it under `partial_execution` and does not assess it; the verdict stays `error`.
+- **Cleanup visibility.** The top-level `cleanup` object has a `status` of `complete`, `incomplete` or
+  `not_needed`, the run directory, and every leftover with its manual remedy. Incomplete cleanup also adds a
+  `cleanup_incomplete` warning and a sentence to the explanation. Neither changes the verdict or any test
+  outcome.
+
+### Known limitations after Step 3
+
+- Reports are deterministic for equal inputs only. Timings, output tails (libtest prints `finished in …`) and
+  the run directory differ between runs, so two runs of the same change do not give byte-identical reports.
+- Without integrity checks (until Step 4) a weakened test can still produce `evidence_backed`. The report says
+  so in its limitations, but the verdict does not take it into account.
+- A candidate test that crashes, times out or does not run is `inconclusive`, not `failed`, as the plan
+  specifies.
+- A test run cut short by an interruption is not recorded in `partial_execution`; only completed runs are.
+- Output tails are lossy UTF-8 and limited to 8 KiB per stream. Build diagnostics are kept in full in the
+  JSON, but only the first one goes into the reason detail.

@@ -32,6 +32,12 @@ impl CommitId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// An id that git never resolved, for unit tests of code that only carries commit ids around.
+    #[cfg(test)]
+    pub(crate) fn unchecked(id: &str) -> Self {
+        Self(id.to_owned())
+    }
 }
 
 impl fmt::Display for CommitId {
