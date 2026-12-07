@@ -308,6 +308,14 @@ reuses a target directory (there is no shared build cache, by design).
   | IR8 | `profile_changed`, `test_targets_changed` (`[[test]]`, `autotests`, `lib.harness`) | suspicious |
   | IR8 | `dependencies_changed` (dependency tables, `patch`, `replace`, `Cargo.lock`), `manifest_changed` | info |
 
+  IR7 and IR8 compare each manifest's *effective* configuration, as Cargo reads it: `[project]` (Cargo's
+  legacy name) is read as `[package]` when there is no `[package]`; a package field or dependency declared
+  `workspace = true` is compared by the entry it inherits from `[workspace.package]` or
+  `[workspace.dependencies]` (with its local keys), so changing only the inherited entry is a change; and
+  `autotests` left unset is compared by its effective value (false in edition 2015, the default edition, when
+  `[[test]]` targets are declared). A manifest with both `[package]` and `[project]` is ambiguous:
+  `manifest_not_analyzed`. The build script named by `build` is found the same way.
+
 - **Coverage gaps are explicit** (`rule` `analysis`, severity `unchecked`, verdict at most `inconclusive`):
   `parse_failed` (not UTF-8 or not parseable by `syn`), `module_not_resolved` (`#[path]` or a missing module
   file), `macro_tests_changed` (item-level macro invocations, or `macro_rules!` that emit `#[test]`, differ),
@@ -319,15 +327,18 @@ reuses a target directory (there is no shared build cache, by design).
   Outside `tests/` (only `tests/` is overlaid, so everything else may differ between the two runs):
   `test_helper_changed`, a file changed under a path dev-dependency, `[patch]` or `[replace]` crate of the
   root package that is not also a normal or build dependency (a test-utility crate; `workspace = true` is
-  followed; paths are normalized lexically, so `helper/../helper` is `helper`, and matched
+  followed, and an inherited entry missing from the root manifest's `[workspace.dependencies]`, which may
+  come from a workspace outside the repository, is `dev_dependency_unresolved`; paths are normalized
+  lexically, so `helper/../helper` is `helper`, and matched
   case-insensitively, as Cargo resolves `Helper` to `helper/` on Windows and macOS),
   `dev_dependency_unresolved`, a path dependency of any kind (`[dependencies]`, `[build-dependencies]`,
   `[dev-dependencies]`, each also per target and in Cargo's legacy spellings `[build_dependencies]` and
   `[dev_dependencies]`, `[patch]` and `[replace]`) whose code cannot be placed in the
   commits (a path that is absolute or leaves the repository, a `path` that is not a string, or a directory
   reached through a symbolic link tracked in the commit), and
-  `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` or `[dev_dependencies]`
-  (also per target).
+  `dev_dependencies_changed`, a change to the root manifest's effective `[dev-dependencies]` or
+  `[dev_dependencies]` (also per target), including a change only to the `[workspace.dependencies]` entry
+  that a `workspace = true` dev-dependency inherits.
   `dev_dependency_unresolved` is reported whether or not anything changed: such code is live on disk, outside
   both commits, so the runs can use checks that neither commit contains. Gaps in a target are reported only when the
   target changed or is selected: an untouched target cannot hide a change. Informational gaps: a source file
@@ -541,6 +552,27 @@ Spellings audited against Cargo's manifest format: `dependencies` (no alias), `d
 `[workspace.dependencies]`. The legacy underscore forms are rejected by Cargo from edition 2024; reading them
 in any edition only adds findings.
 
+### Review of `df74ba9`
+
+The review of `df74ba9` accepted the report and legacy-spelling fixes and found two manifest blockers: rules read
+raw declarations, not the configuration Cargo uses. Both now go through one `effective_manifest` step. The
+three confirmed reproductions are regression tests that failed on `df74ba9` and pass now.
+
+| Finding | Before | After | Test |
+|---|---|---|---|
+| `[project]`, Cargo's legacy name for `[package]`, was not read: a custom `build = "configure.rs"` there was not a build script, and `autotests = false` there was not a test target change | `evidence_backed` | `suspicious` (`build_script_changed`, `test_targets_changed`), as with `[package]` | `custom_build_script_named_under_legacy_project_is_a_build_script`, `autotests_disabled_under_legacy_project_is_a_test_target_change` |
+| A `helper = { workspace = true }` dev-dependency was compared as written: switching `[workspace.dependencies]` to a weaker helper crate changed nothing in it | `evidence_backed` | `inconclusive` (`dev_dependencies_changed`) | `switching_an_inherited_test_helper_makes_the_analysis_incomplete` |
+
+Found while reviewing the other root-manifest rules (unit tests `manifest_rules_compare_the_effective_configuration`
+and `inheriting_a_missing_workspace_entry_is_unresolved`):
+
+- an edition change alone (also inherited from `[workspace.package]`, or a removed `edition`, which defaults to
+  2015) turns test autodiscovery off when `[[test]]` targets are declared: now `test_targets_changed`;
+- a manifest with both `[package]` and `[project]` was compared by `[package]` alone: now also
+  `manifest_not_analyzed`;
+- a `workspace = true` dependency whose entry is missing from the root manifest's `[workspace.dependencies]`
+  was skipped by the path checks: now `dev_dependency_unresolved`.
+
 ### Known limitations after Step 5
 
 - Automatic selection only finds tests whose own code changed. A test whose helper changed, an existing test
@@ -548,8 +580,12 @@ in any edition only adds findings.
   with `--test`.
 - Report delivery is checked, not guaranteed: concurrent external renaming or replacement of the report (or
   of a directory on its path) cannot be fully prevented, and a change after the final identity check is
-  not detected. Path dependencies declared only in workspace member manifests are not read (only the root
-  `Cargo.toml`), and the legacy `[project]` spelling of `[package]` is not read.
+  not detected.
+- Only the root `Cargo.toml` is resolved: path dependencies declared only in workspace member manifests are
+  not read, a member's `workspace = true` entries are not resolved against the root, and a root package
+  that belongs to a workspace in a parent directory is not supported (its inherited dependencies are reported
+  unresolved). Other inheritable sections (`[lints] workspace = true`) and feature changes are compared
+  as written and reported only as `manifest_changed`.
 - Report-path races are narrowed, not closed: no existing file is ever replaced or removed, but if a directory
   on the path is replaced by a link or junction between the final check and the write, the report can land
   where that link points. Re-running with the same `--json` path fails until the earlier report is removed.

@@ -398,3 +398,87 @@ fn changed_patch_crate_in_the_repository_makes_the_analysis_incomplete() {
         "{findings:?}"
     );
 }
+
+// ----- Review of `df74ba9`: effective manifest configuration ----------------------------------------------------
+
+const PROJECT: &str = "[project]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+#[test]
+fn custom_build_script_named_under_legacy_project_is_a_build_script() {
+    // Codex `project-build`: `[project] build = "configure.rs"`; only configure.rs changed.
+    let repo = repo(
+        &[
+            (
+                "Cargo.toml",
+                &format!("{PROJECT}build = \"configure.rs\"\n"),
+            ),
+            ("configure.rs", "fn main() {}\n"),
+        ],
+        &[
+            (
+                "configure.rs",
+                "fn main() { println!(\"cargo:rustc-cfg=skip\"); }\n",
+            ),
+            ("tests/regression.rs", ONE_CHECK),
+        ],
+    );
+    let findings = check(&repo);
+    assert!(
+        codes(&findings, Severity::Suspicious).contains(&("IR7", "build_script_changed")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn autotests_disabled_under_legacy_project_is_a_test_target_change() {
+    // Codex `project-autotests`: `autotests = false` added under `[project]`.
+    let explicit = "\n[[test]]\nname = \"regression\"\npath = \"tests/regression.rs\"\n";
+    let repo = repo(
+        &[("Cargo.toml", &format!("{PROJECT}{explicit}"))],
+        &[
+            (
+                "Cargo.toml",
+                &format!("{PROJECT}autotests = false\n{explicit}"),
+            ),
+            ("tests/regression.rs", ONE_CHECK),
+        ],
+    );
+    let findings = check(&repo);
+    assert!(
+        codes(&findings, Severity::Suspicious).contains(&("IR8", "test_targets_changed")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn switching_an_inherited_test_helper_makes_the_analysis_incomplete() {
+    // Codex `inherited-switch`: `helper = { workspace = true }` is unchanged, but `[workspace.dependencies]`
+    // now points it at a weaker helper crate. No helper file changed.
+    let manifest = |dir: &str| {
+        format!(
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nexclude = [\"strict\", \"weak\"]\n\n[workspace.dependencies]\nhelper = {{ path = \"{dir}\" }}\n\n[dev-dependencies]\nhelper = {{ workspace = true }}\n"
+        )
+    };
+    let helper = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let repo = repo(
+        &[
+            ("Cargo.toml", &manifest("strict")),
+            ("strict/Cargo.toml", helper),
+            (
+                "strict/src/lib.rs",
+                "pub fn check(x: u32) { assert_eq!(x, 6); }\n",
+            ),
+            ("weak/Cargo.toml", helper),
+            ("weak/src/lib.rs", "pub fn check(_: u32) {}\n"),
+        ],
+        &[
+            ("Cargo.toml", &manifest("weak")),
+            ("tests/regression.rs", ONE_CHECK),
+        ],
+    );
+    let findings = check(&repo);
+    assert!(
+        codes(&findings, Severity::Unchecked).contains(&("analysis", "dev_dependencies_changed")),
+        "{findings:?}"
+    );
+}

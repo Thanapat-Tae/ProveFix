@@ -123,8 +123,9 @@ fn analyze(
     for commit in [&base, &cand] {
         if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
             && let Ok(table) = text.parse::<toml::Table>()
-            && let Some(toml::Value::String(build)) =
-                table.get("package").and_then(|p| p.get("build"))
+            && let Some(toml::Value::String(build)) = effective_manifest(table)
+                .get("package")
+                .and_then(|p| p.get("build"))
         {
             build_scripts.insert(build.trim_start_matches("./").to_owned());
         }
@@ -271,6 +272,69 @@ fn analyze(
     Ok(())
 }
 
+/// A manifest as Cargo reads it, for comparing what it configures rather than how it is written: `[project]`,
+/// Cargo's legacy name for `[package]`, is read as `[package]` when there is no `[package]`, and every package
+/// field or dependency declared with `workspace = true` is replaced by the entry it inherits from
+/// `[workspace.package]` or `[workspace.dependencies]`, paired with its local keys (`features`, `optional`), so
+/// a change on either side changes the declaration. An entry with nothing to inherit is left as written.
+fn effective_manifest(mut manifest: toml::Table) -> toml::Table {
+    if !manifest.contains_key("package")
+        && let Some(project) = manifest.remove("project")
+    {
+        manifest.insert("package".to_owned(), project);
+    }
+    let workspace = manifest.get("workspace").cloned();
+    let source = |key: &str| workspace.as_ref().and_then(|w| w.get(key));
+    let inherit = |entries: Option<&mut toml::Value>, from: Option<&toml::Value>| {
+        let (Some(entries), Some(from)) = (entries.and_then(toml::Value::as_table_mut), from)
+        else {
+            return;
+        };
+        for (name, entry) in entries.iter_mut() {
+            if entry.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                && let Some(inherited) = from.get(name)
+            {
+                *entry = toml::Value::Array(vec![inherited.clone(), entry.clone()]);
+            }
+        }
+    };
+    inherit(manifest.get_mut("package"), source("package"));
+    for kind in ["dependencies", "build-dependencies", "dev-dependencies"] {
+        for key in spellings(kind) {
+            inherit(manifest.get_mut(*key), source("dependencies"));
+            for platform in manifest
+                .get_mut("target")
+                .and_then(toml::Value::as_table_mut)
+                .into_iter()
+                .flat_map(|t| t.iter_mut().map(|(_, v)| v))
+            {
+                inherit(platform.get_mut(*key), source("dependencies"));
+            }
+        }
+    }
+    // `autotests` left unset is false in edition 2015 (the default edition) when `[[test]]` targets are
+    // declared, and true otherwise: changing the edition alone can turn test discovery off.
+    let declared = manifest.contains_key("test");
+    if let Some(package) = manifest
+        .get_mut("package")
+        .and_then(toml::Value::as_table_mut)
+        && !package.contains_key("autotests")
+    {
+        let edition = match package.get("edition") {
+            None => Some("2015"),
+            Some(toml::Value::String(edition)) => Some(edition.as_str()),
+            // Inherited from `[workspace.package]`, paired with the local `{ workspace = true }` above.
+            Some(toml::Value::Array(pair)) => pair.first().and_then(toml::Value::as_str),
+            Some(_) => None,
+        };
+        if let Some(edition) = edition {
+            let autotests = !(edition == "2015" && declared);
+            package.insert("autotests".to_owned(), toml::Value::Boolean(autotests));
+        }
+    }
+    manifest
+}
+
 /// Every spelling Cargo accepts for the dependency table `kind`: the canonical name and, for dev- and build-
 /// dependencies, the legacy `dev_dependencies` and `build_dependencies` (accepted, with a warning, before
 /// edition 2024). Each spelling is read wherever the canonical one is, so a legacy table is never skipped.
@@ -323,7 +387,18 @@ fn path_dependencies(
     let mut unresolved = BTreeMap::new();
     for (name, dep) in tables.iter().flat_map(|t| t.iter()) {
         let dep = if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-            workspace.and_then(|w| w.get(name)).unwrap_or(dep)
+            match workspace.and_then(|w| w.get(name)) {
+                Some(inherited) => inherited,
+                None => {
+                    unresolved.insert(
+                        name.clone(),
+                        "it inherits from `[workspace.dependencies]`, which has no such entry in the root \
+                         manifest (it may come from a workspace outside the repository)"
+                            .to_owned(),
+                    );
+                    continue;
+                }
+            }
         } else {
             dep
         };
@@ -1999,7 +2074,7 @@ fn compare_source(path: &str, base: Option<&str>, cand: Option<&str>, out: &mut 
 
 fn compare_manifest(path: &str, base: Option<&str>, cand: Option<&str>, out: &mut Findings) {
     let parse = |text: Option<&str>| text.map_or(Ok(toml::Table::new()), str::parse::<toml::Table>);
-    let (mut b, mut c) = match (parse(base), parse(cand)) {
+    let (b, c) = match (parse(base), parse(cand)) {
         (Ok(b), Ok(c)) => (b, c),
         (Err(e), _) | (_, Err(e)) => {
             out.unchecked(
@@ -2013,6 +2088,19 @@ fn compare_manifest(path: &str, base: Option<&str>, cand: Option<&str>, out: &mu
             return;
         }
     };
+    if [&b, &c]
+        .iter()
+        .any(|t| t.contains_key("package") && t.contains_key("project"))
+    {
+        out.unchecked(
+            "manifest_not_analyzed",
+            Some(path),
+            "The manifest has both [package] and its legacy name [project]; which one Cargo reads is not \
+             certain, so IR7 and IR8 checked [package] only."
+                .to_owned(),
+        );
+    }
+    let (mut b, mut c) = (effective_manifest(b), effective_manifest(c));
     let take = |table: &mut toml::Table, keys: &[&str]| -> Option<toml::Value> {
         let (last, parents) = keys.split_last()?;
         let mut t = table;

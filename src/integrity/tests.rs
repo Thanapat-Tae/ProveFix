@@ -728,6 +728,85 @@ fn profile_and_test_target_changes_are_suspicious() {
 }
 
 #[test]
+fn manifest_rules_compare_the_effective_configuration() {
+    // Review of `df74ba9`: rules read the raw `[package]` and raw `workspace = true` declarations.
+    let codes = |base: &str, cand: &str| -> Vec<String> {
+        manifest(base, cand)
+            .into_iter()
+            .map(|(_, _, c)| c)
+            .collect()
+    };
+    let project = MANIFEST.replace("[package]", "[project]");
+    // `[project]` is read as `[package]`: its build script and autotests settings are checked, and renaming
+    // the section alone changes nothing Cargo reads.
+    let cand = project.replace(
+        "edition = \"2024\"\n",
+        "edition = \"2024\"\nbuild = \"gen.rs\"\n",
+    );
+    assert!(codes(&project, &cand).contains(&"build_script_changed".to_owned()));
+    let cand = project.replace(
+        "edition = \"2024\"\n",
+        "edition = \"2024\"\nautotests = false\n",
+    );
+    assert!(codes(&project, &cand).contains(&"test_targets_changed".to_owned()));
+    assert_eq!(codes(MANIFEST, &project), Vec::<String>::new());
+    // Both names: which one Cargo reads is ambiguous, so the analysis is incomplete.
+    let both = format!("{MANIFEST}\n[project]\nbuild = \"gen.rs\"\n");
+    assert!(codes(MANIFEST, &both).contains(&"manifest_not_analyzed".to_owned()));
+    // An edition change alone turns autodiscovery off when `[[test]]` targets are declared (edition 2015,
+    // also the default when `edition` is missing).
+    let targets = format!("{MANIFEST}\n[[test]]\nname = \"regression\"\n");
+    let cand = targets.replace("edition = \"2024\"\n", "edition = \"2015\"\n");
+    assert!(codes(&targets, &cand).contains(&"test_targets_changed".to_owned()));
+    let cand = targets.replace("edition = \"2024\"\n", "");
+    assert!(codes(&targets, &cand).contains(&"test_targets_changed".to_owned()));
+    // ... including an edition inherited from `[workspace.package]`.
+    let inherited = |edition: &str| {
+        targets.replace("edition = \"2024\"\n", "edition = { workspace = true }\n")
+            + &format!("\n[workspace.package]\nedition = \"{edition}\"\n")
+    };
+    assert!(
+        codes(&inherited("2021"), &inherited("2015")).contains(&"test_targets_changed".to_owned())
+    );
+    // Inherited dev-dependencies are compared by what they inherit, per target too.
+    let dev = |table: &str, version: &str| {
+        format!(
+            "{MANIFEST}\n[workspace.dependencies]\nhelper = \"{version}\"\n\n[{table}]\nhelper = {{ workspace = true }}\n"
+        )
+    };
+    for table in [
+        "dev-dependencies",
+        "dev_dependencies",
+        "target.'cfg(unix)'.dev-dependencies",
+    ] {
+        assert!(
+            codes(&dev(table, "1"), &dev(table, "2"))
+                .contains(&"dev_dependencies_changed".to_owned()),
+            "{table}"
+        );
+    }
+    // A normal dependency's inherited version is still only a dependency change.
+    let normal = |version: &str| {
+        MANIFEST.replace("serde = \"1\"", "serde = { workspace = true }")
+            + &format!("\n[workspace.dependencies]\nserde = \"{version}\"\n")
+    };
+    assert_eq!(codes(&normal("1"), &normal("2")), ["dependencies_changed"]);
+}
+
+#[test]
+fn inheriting_a_missing_workspace_entry_is_unresolved() {
+    // The entry would come from a workspace outside the repository (or Cargo rejects the manifest): the
+    // dependency cannot be checked, so it must not look checked.
+    let manifest: toml::Table =
+        format!("{MANIFEST}\n[dev-dependencies]\nhelper = {{ workspace = true }}\n")
+            .parse()
+            .unwrap();
+    let (dirs, unresolved) = path_dependencies(&manifest, "dev-dependencies");
+    assert!(dirs.is_empty());
+    assert_eq!(unresolved.keys().collect::<Vec<_>>(), ["helper"]);
+}
+
+#[test]
 fn dependency_and_metadata_changes_are_info() {
     let i = |code: &str| ("IR8".to_owned(), Severity::Info, code.to_owned());
     assert_eq!(
