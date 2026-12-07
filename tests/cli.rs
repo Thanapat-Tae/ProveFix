@@ -1,0 +1,601 @@
+//! End-to-end: the compiled `provefix` binary on fixture repositories.
+
+// Each test crate compiles the shared fixture module and uses only part of it.
+#[allow(dead_code)]
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::FixtureRepo;
+use serde_json::Value;
+
+const BUGGY: &str = "pub fn double(x: u32) -> u32 {\n    x + 1\n}\n";
+const FIXED: &str = "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n";
+const TWO_CHECKS: &str = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n    assert_eq!(fixture::double(0), 0);\n}\n";
+const ONE_CHECK: &str = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n}\n";
+
+fn provefix(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .args(args)
+        .output()
+        .expect("run provefix")
+}
+
+/// Commit `base` files, then `candidate` files (empty contents remove a file).
+fn repo(base: &[(&str, &str)], candidate: &[(&str, &str)]) -> FixtureRepo {
+    let mut repo = FixtureRepo::with_crate();
+    for (path, text) in base {
+        repo.write(path, text);
+    }
+    repo.commit("baseline");
+    for (path, text) in candidate {
+        if text.is_empty() {
+            repo.remove(path);
+        } else {
+            repo.write(path, text);
+        }
+    }
+    repo.commit("candidate");
+    repo
+}
+
+/// Outside the repository: the fixture's own temporary directory.
+fn report_path(repo: &FixtureRepo, name: &str) -> PathBuf {
+    repo.path().parent().expect("fixture root").join(name)
+}
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    json: Value,
+}
+
+/// `provefix verify` on HEAD~1..HEAD with one repeat, writing the JSON report outside the repository.
+fn verify(repo: &FixtureRepo, extra: &[&str]) -> Run {
+    let json_path = report_path(repo, "report.json");
+    let repo_arg = repo.path().to_str().unwrap();
+    let mut args = vec![
+        "verify",
+        "--repo",
+        repo_arg,
+        "--base",
+        "HEAD~1",
+        "--candidate",
+        "HEAD",
+        "--repeat",
+        "1",
+        "--json",
+        json_path.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let out = provefix(&args);
+    let json = std::fs::read_to_string(&json_path)
+        .map(|t| serde_json::from_str(&t).expect("the report is JSON"))
+        .unwrap_or(Value::Null);
+    let _ = std::fs::remove_file(&json_path);
+    Run {
+        code: out.status.code().expect("exit code"),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+        json,
+    }
+}
+
+#[test]
+fn help_and_version() {
+    let out = provefix(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("provefix verify --base <rev> --candidate <rev>"));
+    assert!(help.contains("3  inconclusive"));
+    let out = provefix(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!("provefix {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn bad_usage_exits_4_with_a_message() {
+    let out = provefix(&["verify", "--base", "HEAD"]);
+    assert_eq!(out.status.code(), Some(4));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("missing --candidate"), "{err}");
+    assert!(err.contains("provefix --help"));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn genuine_fix_with_automatic_selection_exits_0() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("provefix verify: EVIDENCE-BACKED"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("1 selected automatically"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("tests/regression.rs::doubles   baseline: failed   candidate: passed"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("not proof"));
+    assert_eq!(run.json["verdict"], "evidence_backed");
+    assert_eq!(run.json["requested"]["selection"], "automatic");
+    assert_eq!(run.json["requested"]["baseline"], "HEAD~1");
+    assert_eq!(run.json["verification"]["integrity_checked"], true);
+    assert_eq!(run.json["cleanup"]["status"], "complete");
+    assert_eq!(
+        run.json["execution"]["commits"]["candidate"],
+        repo.git(&["rev-parse", "HEAD"]).trim()
+    );
+}
+
+#[test]
+fn weakened_regression_test_exits_2() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/regression.rs", TWO_CHECKS)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 2, "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.starts_with("provefix verify: SUSPICIOUS"));
+    assert!(
+        run.stdout
+            .contains("[suspicious] IR3 assertions_reduced tests/regression.rs"),
+        "{}",
+        run.stdout
+    );
+    // The execution evidence is still shown.
+    assert!(
+        run.stdout.contains("baseline: failed   candidate: passed"),
+        "{}",
+        run.stdout
+    );
+    // Each finding's message is shown once; the reason only refers to it. The JSON keeps both.
+    assert_eq!(
+        run.stdout.matches("has fewer checks").count(),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(
+            "[suspicious] integrity_finding: 1 finding(s), listed under integrity findings"
+        ),
+        "{}",
+        run.stdout
+    );
+    let reasons = run.json["reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r["code"] == "integrity_finding"
+        && r["detail"].as_str().unwrap().contains("has fewer checks")));
+}
+
+#[test]
+fn candidate_failing_its_test_exits_1() {
+    let still_buggy = "pub fn double(x: u32) -> u32 {\n    x + 2\n}\n";
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[
+            ("src/lib.rs", still_buggy),
+            ("tests/regression.rs", ONE_CHECK),
+        ],
+    );
+    let run = verify(&repo, &["--test", "tests/regression.rs::doubles"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("candidate: failed"));
+    assert_eq!(run.json["requested"]["selection"], "explicit");
+}
+
+#[test]
+fn incomplete_analysis_is_never_evidence_backed() {
+    // A real fix, but expected data under tests/ also changed: the analysis cannot judge it.
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/data/expected.txt", "6\n")],
+        &[
+            ("src/lib.rs", FIXED),
+            ("tests/regression.rs", ONE_CHECK),
+            ("tests/data/expected.txt", "7\n"),
+        ],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 3, "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("baseline: failed   candidate: passed"));
+    assert!(run.stdout.contains("INCOMPLETE"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("[unchecked] analysis test_data_changed")
+    );
+    assert_eq!(run.json["verification"]["differential"], "evidence");
+    assert_eq!(run.json["verification"]["integrity_checked"], false);
+    // Regression: a broken line continuation once put a run of spaces inside this explanation.
+    let explanation = run.json["explanation"].as_str().unwrap();
+    assert!(
+        explanation.contains("the integrity analysis could not cover the whole change"),
+        "{explanation}"
+    );
+    assert!(!explanation.contains("  "), "{explanation}");
+}
+
+#[test]
+fn test_passing_on_baseline_exits_3() {
+    let repo = repo(
+        &[("src/lib.rs", FIXED)],
+        &[("tests/regression.rs", ONE_CHECK)],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 3, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("[inconclusive] baseline_test_passed"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn operational_errors_exit_4_and_explain_themselves() {
+    let repo = repo(&[("src/lib.rs", BUGGY)], &[("src/lib.rs", FIXED)]);
+    // No test was added or modified.
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 4, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("[error] no_tests_selected"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains("--test tests/<file>.rs::<name>"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(run.json["verdict"], "error");
+
+    // An unknown revision.
+    let out = provefix(&[
+        "verify",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--base",
+        "no-such-rev",
+        "--candidate",
+        "HEAD",
+    ]);
+    assert_eq!(out.status.code(), Some(4));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("revision \"no-such-rev\" does not name a commit"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn report_path_inside_the_repository_is_refused() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let before = repo.git(&["status", "--porcelain", "--ignored"]);
+    let lib = std::fs::read_to_string(repo.path().join("src/lib.rs")).unwrap();
+    for target in ["src/lib.rs", "report.json", ".git/config", "target/x.json"] {
+        let path = repo.path().join(target);
+        let out = provefix(&[
+            "verify",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--base",
+            "HEAD~1",
+            "--candidate",
+            "HEAD",
+            "--json",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(4), "{target}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("inside the repository") || err.contains("does not exist"),
+            "{target}: {err}"
+        );
+        assert!(out.stdout.is_empty(), "nothing ran for {target}");
+    }
+    // Relative to the current directory, too.
+    let out = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .current_dir(repo.path().join("src"))
+        .args([
+            "verify",
+            "--repo",
+            "..",
+            "--base",
+            "HEAD~1",
+            "--candidate",
+            "HEAD",
+            "--json",
+            "lib.rs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("src/lib.rs")).unwrap(),
+        lib
+    );
+    assert_eq!(repo.git(&["status", "--porcelain", "--ignored"]), before);
+}
+
+/// `provefix verify` on HEAD~1..HEAD writing the report to `json`; nothing runs if the path is refused.
+fn verify_to(repo: &FixtureRepo, json: &Path) -> Output {
+    provefix(&[
+        "verify",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--base",
+        "HEAD~1",
+        "--candidate",
+        "HEAD",
+        "--repeat",
+        "1",
+        "--json",
+        json.to_str().unwrap(),
+    ])
+}
+
+#[test]
+fn report_path_in_a_linked_worktree_is_refused() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let linked = report_path(&repo, "linked");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        linked.to_str().unwrap(),
+        "HEAD",
+    ]);
+    let admin = repo.path().join(".git/worktrees/linked");
+    assert!(admin.join("HEAD").is_file(), "the worktree's git directory");
+    for path in [
+        linked.join("src/lib.rs"),
+        linked.join(".git"),
+        linked.join("new.json"),
+        admin.join("HEAD"),
+    ] {
+        let before = std::fs::read(&path).ok();
+        let out = verify_to(&repo, &path);
+        assert_eq!(out.status.code(), Some(4), "{}", path.display());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("inside the repository"),
+            "{}: {err}",
+            path.display()
+        );
+        assert!(
+            !err.contains(r"\\?\"),
+            "paths are shown without the verbatim prefix: {err}"
+        );
+        assert!(out.stdout.is_empty(), "nothing ran for {}", path.display());
+        assert_eq!(std::fs::read(&path).ok(), before, "{}", path.display());
+    }
+    // Run from inside the linked worktree, the main working tree is protected too.
+    let out = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .current_dir(&linked)
+        .args([
+            "verify",
+            "--base",
+            "HEAD~1",
+            "--candidate",
+            "HEAD",
+            "--json",
+        ])
+        .arg(repo.path().join("src/lib.rs"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("inside the repository")
+    );
+}
+
+#[test]
+fn report_replaces_only_an_earlier_report() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    // An unrelated file is kept, and nothing runs.
+    let notes = report_path(&repo, "notes.json");
+    std::fs::write(&notes, "{\"mine\": true}").unwrap();
+    let out = verify_to(&repo, &notes);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("is not a ProveFix report"),
+        "refused"
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "{\"mine\": true}");
+
+    // An earlier report is replaced, and no temporary file is left next to it.
+    let report = report_path(&repo, "replaced.json");
+    assert_eq!(verify_to(&repo, &report).status.code(), Some(0));
+    let first: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    let out = verify_to(&repo, &report);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(first["schema"], "provefix.report");
+    assert_eq!(second["verdict"], "evidence_backed");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("report: "), "{stdout}");
+    assert!(!stdout.contains(r"\\?\"), "{stdout}");
+    let dir = report.parent().unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn json_to_stdout_moves_the_summary_to_stderr() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let out = provefix(&[
+        "verify",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--base",
+        "HEAD~1",
+        "--candidate",
+        "HEAD",
+        "--repeat",
+        "1",
+        "--json",
+        "-",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("stdout is only the JSON report");
+    assert_eq!(json["verdict"], "evidence_backed");
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .starts_with("provefix verify: EVIDENCE-BACKED")
+    );
+}
+
+#[test]
+fn kept_worktrees_are_reported_and_removable() {
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let run = verify(&repo, &["--keep-worktrees"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.json["cleanup"]["status"], "retained");
+    assert_eq!(run.json["warnings"][0]["code"], "worktrees_retained");
+    let detail = run.json["warnings"][0]["detail"].as_str().unwrap();
+    assert!(!detail.contains("  "), "{detail}");
+    assert!(run.stdout.contains("remove with: git -C"), "{}", run.stdout);
+    let leftovers = run.json["cleanup"]["leftovers"].as_array().unwrap();
+    assert_eq!(leftovers.len(), 3);
+    let worktrees: Vec<&str> = leftovers[..2]
+        .iter()
+        .map(|l| l["path"].as_str().unwrap())
+        .collect();
+    for path in &worktrees {
+        assert!(Path::new(path).join("Cargo.toml").exists(), "{path}");
+    }
+    let listed = repo.git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("locked").count(), 2, "{listed}");
+
+    // The reported commands remove them.
+    for path in &worktrees {
+        repo.git(&["worktree", "remove", "--force", "--force", path]);
+    }
+    std::fs::remove_dir_all(leftovers[2]["path"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        repo.git(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+/// Ctrl-Break (Ctrl-C cannot be sent to another process group on Windows) in the middle of a test run.
+#[cfg(windows)]
+#[test]
+fn interrupt_stops_the_run_and_removes_its_worktrees() {
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let slow = "#[test]\nfn doubles() {\n    std::thread::sleep(std::time::Duration::from_secs(120));\n    assert_eq!(fixture::double(3), 6);\n}\n";
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", slow)],
+    );
+    let json_path = report_path(&repo, "interrupted.json");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .args([
+            "verify",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--base",
+            "HEAD~1",
+            "--candidate",
+            "HEAD",
+        ])
+        .args(["--repeat", "1", "--json", json_path.to_str().unwrap()])
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until both worktrees exist and the builds have had time to finish.
+    let start = Instant::now();
+    while repo
+        .git(&["worktree", "list", "--porcelain"])
+        .matches("worktree ")
+        .count()
+        < 3
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "worktrees never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(8));
+    // SAFETY: plain Win32 call with a process group id we created.
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+    if sent == 0 {
+        eprintln!(
+            "skipped: no console to send Ctrl-Break through: {}",
+            std::io::Error::last_os_error()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "the run was not cut short"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(4), "{stdout}");
+    assert!(stdout.contains("[error] interrupted"), "{stdout}");
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(json["cleanup"]["status"], "complete");
+    assert!(!Path::new(json["cleanup"]["run_root"].as_str().unwrap()).exists());
+    assert_eq!(
+        repo.git(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}

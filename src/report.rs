@@ -276,12 +276,15 @@ pub struct Verification {
 pub enum WarningCode {
     /// Some temporary worktrees or directories could not be removed.
     CleanupIncomplete,
+    /// The worktrees were kept on request and must be removed by hand.
+    WorktreesRetained,
 }
 
 impl WarningCode {
     pub fn as_str(self) -> &'static str {
         match self {
             WarningCode::CleanupIncomplete => "cleanup_incomplete",
+            WarningCode::WorktreesRetained => "worktrees_retained",
         }
     }
 }
@@ -318,7 +321,25 @@ impl Report {
     }
 }
 
-/// Build the report for one invocation of [`run::execute`].
+/// How the selected tests were chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// Named by the caller.
+    Explicit,
+    /// The tests the candidate adds or modifies under `tests/`, found by [`crate::integrity::changed_tests`].
+    Automatic,
+}
+
+impl Selection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Selection::Explicit => "explicit",
+            Selection::Automatic => "automatic",
+        }
+    }
+}
+
+/// Build the report for one invocation of [`run::execute`] with explicitly selected tests.
 ///
 /// On a failure the verdict is `error`. Whatever the run had established is reported under
 /// `partial_execution`, but none of it is assessed.
@@ -326,6 +347,16 @@ pub fn report(
     opts: &Options,
     result: &Result<Execution, run::Failure>,
     integrity: &Integrity,
+) -> Report {
+    report_with_selection(opts, result, integrity, Selection::Explicit)
+}
+
+/// [`report`], recording how the tests were selected.
+pub fn report_with_selection(
+    opts: &Options,
+    result: &Result<Execution, run::Failure>,
+    integrity: &Integrity,
+    selection: Selection,
 ) -> Report {
     let (reasons, cleanup) = match result {
         Ok(execution) => (
@@ -361,22 +392,26 @@ pub fn report(
     };
     let warnings: Vec<Warning> = cleanup
         .filter(|c| !c.leftovers.is_empty())
-        .map(|c| Warning {
-            code: WarningCode::CleanupIncomplete,
-            detail: format!(
-                "{} temporary path(s) could not be removed; test outcomes are unaffected. See `cleanup.leftovers`.",
-                c.leftovers.len()
-            ),
+        .map(|c| match c.retained {
+            true => Warning {
+                code: WarningCode::WorktreesRetained,
+                detail: "The worktrees were kept on request; they stay registered and locked in the repository until removed with the commands in `cleanup.leftovers`."
+                    .to_owned(),
+            },
+            false => Warning {
+                code: WarningCode::CleanupIncomplete,
+                detail: format!(
+                    "{} temporary path(s) could not be removed; test outcomes are unaffected. See `cleanup.leftovers`.",
+                    c.leftovers.len()
+                ),
+            },
         })
         .into_iter()
         .collect();
-    let explanation = explain(
-        verdict,
-        &reasons,
-        verification,
-        !warnings.is_empty(),
-        result,
-    );
+    let cleanup_incomplete = warnings
+        .iter()
+        .any(|w| w.code == WarningCode::CleanupIncomplete);
+    let explanation = explain(verdict, &reasons, verification, cleanup_incomplete, result);
     let json = to_json(&Parts {
         opts,
         result,
@@ -387,6 +422,7 @@ pub fn report(
         explanation: &explanation,
         warnings: &warnings,
         cleanup,
+        selection,
     });
     Report {
         verdict,
@@ -427,7 +463,7 @@ fn explain(
             This is differential evidence for these tests only, not proof that the change is correct."
             .to_owned(),
         Verdict::Inconclusive if verification.differential == Differential::Evidence => {
-            "Every selected test failed on the baseline and passed on the candidate, but the integrity analysis             could not cover the whole change; see `reasons`."
+            "Every selected test failed on the baseline and passed on the candidate, but the integrity analysis could not cover the whole change; see `reasons`."
                 .to_owned()
         }
         Verdict::Inconclusive => {
@@ -663,6 +699,7 @@ struct Parts<'a> {
     explanation: &'a str,
     warnings: &'a [Warning],
     cleanup: Option<&'a CleanupReport>,
+    selection: Selection,
 }
 
 fn to_json(parts: &Parts) -> Value {
@@ -676,6 +713,7 @@ fn to_json(parts: &Parts) -> Value {
         explanation,
         warnings,
         cleanup,
+        selection,
     } = *parts;
     json!({
         "schema": SCHEMA,
@@ -705,6 +743,8 @@ fn to_json(parts: &Parts) -> Value {
             "repeat": opts.repeat.get(),
             "test_timeout_ms": millis(opts.test_timeout),
             "build_timeout_ms": millis(opts.build_timeout),
+            "keep_worktrees": opts.keep_worktrees,
+            "selection": selection.as_str(),
         },
         "selected_tests": opts.tests.iter().map(selector_json).collect::<Vec<_>>(),
         "execution": result.as_ref().ok().map(execution_json),
@@ -762,12 +802,17 @@ fn execution_json(execution: &Execution) -> Value {
     })
 }
 
-/// `status` is `complete`, `incomplete` (see `leftovers`) or `not_needed` (nothing was created).
+/// `status` is `complete`, `incomplete` (see `leftovers`), `retained` (kept on request; see `leftovers`) or
+/// `not_needed` (nothing was created).
 fn cleanup_json(cleanup: Option<&CleanupReport>) -> Value {
     match cleanup {
         None => json!({ "status": "not_needed", "run_root": null, "leftovers": [] }),
         Some(c) => json!({
-            "status": if c.leftovers.is_empty() { "complete" } else { "incomplete" },
+            "status": match (c.retained, c.leftovers.is_empty()) {
+                (true, _) => "retained",
+                (false, true) => "complete",
+                (false, false) => "incomplete",
+            },
             "run_root": c.run_root.to_string_lossy(),
             "leftovers": c.leftovers.iter().map(|l| json!({
                 "path": l.path.to_string_lossy(),
@@ -965,6 +1010,7 @@ mod tests {
             cleanup: CleanupReport {
                 run_root: PathBuf::from("run-root"),
                 leftovers: Vec::new(),
+                retained: false,
             },
             timings: Timings {
                 prepare: Duration::from_millis(400),
@@ -1431,6 +1477,7 @@ mod tests {
             cleanup: Some(CleanupReport {
                 run_root: PathBuf::from("run-root"),
                 leftovers: Vec::new(),
+                retained: false,
             }),
         };
         let failure = run::Failure {
@@ -1514,6 +1561,7 @@ mod tests {
                 cleanup: Some(CleanupReport {
                     run_root: PathBuf::from("run-root"),
                     leftovers: vec![leftover],
+                    retained: false,
                 }),
                 ..run::Partial::default()
             }),

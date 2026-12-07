@@ -35,6 +35,8 @@ pub struct CleanupReport {
     pub run_root: PathBuf,
     /// Empty when everything was removed.
     pub leftovers: Vec<Leftover>,
+    /// The worktrees and the run root were kept on request (`leftovers` lists them); nothing was removed.
+    pub retained: bool,
 }
 
 pub(crate) struct Workspace {
@@ -169,6 +171,38 @@ impl Workspace {
         CleanupReport {
             run_root: self.root.clone(),
             leftovers,
+            retained: false,
+        }
+    }
+
+    /// Keep this run's worktrees and root for inspection, and say how to remove them later.
+    pub(crate) fn retain(&mut self) -> CleanupReport {
+        self.cleaned = true;
+        let mut leftovers: Vec<Leftover> = self
+            .worktrees
+            .drain(..)
+            .map(|path| Leftover {
+                remedy: format!(
+                    "git -C \"{}\" worktree remove --force --force \"{}\"",
+                    self.repo.display(),
+                    path.display()
+                ),
+                path,
+                error: "kept on request".to_owned(),
+            })
+            .collect();
+        leftovers.push(Leftover {
+            path: self.root.clone(),
+            error: "kept on request".to_owned(),
+            remedy: format!(
+                "delete the directory \"{}\" after removing the worktrees",
+                self.root.display()
+            ),
+        });
+        CleanupReport {
+            run_root: self.root.clone(),
+            leftovers,
+            retained: true,
         }
     }
 }

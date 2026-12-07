@@ -96,7 +96,9 @@
     "baseline": "main~1",
     "build_timeout_ms": 1800000,
     "candidate": "main",
+    "keep_worktrees": false,
     "repeat": 2,
+    "selection": "explicit",
     "test_timeout_ms": 300000
   },
   "schema": "provefix.report",

@@ -87,7 +87,7 @@ in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` 
 2. `run`. **(done; see below)**
 3. `report`. **(done; see below)**
 4. `integrity`. **(done; see below)**
-5. CLI and JSON.
+5. CLI and JSON. **(implemented, under review; see below)**
 
 Each step ends with formatting, Clippy and tests, and is reviewed before the next one starts.
 
@@ -346,3 +346,77 @@ unit tests).
 - Unit tests in `src/` are not compared (they are not run either); `cfg(test)` changes there are info only.
 - A `#[path]` module or macro-generated test in a changed or selected target makes the verdict
   `inconclusive`, even when the change is harmless.
+
+### Audit note: reflexive comparisons are not universally vacuous
+
+Step 4 treats `assert!(x == x)`, `x <= x`, `x >= x`, `assert_eq!(x, x)` and `!(x != x)` as vacuous, by token
+identity alone. That is not sound in Rust, and an independent audit should weigh it:
+
+- **NaN.** For floating-point values `x == x` is false when `x` is NaN, so `assert!(x == x)` is a real
+  "not NaN" check (`assert_eq!(x, x)` likewise fails on NaN).
+- **Custom equality.** `PartialEq` and `PartialOrd` are user code; nothing makes them reflexive. The
+  assertion may test the implementation itself, or have side effects.
+- **Side effects and differing values.** Identical tokens need not be identical values:
+  `assert_eq!(it.next(), it.next())`, `assert_eq!(rand(), rand())`, `assert!(counter() <= counter())`.
+
+The consequence is a possible **false positive**: replacing a real assertion by one of these is reported as
+`assertions_reduced` (suspicious), and a selected test whose only check is one of them as
+`test_without_assertions`. It cannot cause a false negative. The literal-only patterns (`true`, `!false`,
+`c || true`, `matches!(x, _)`, `assert_ne!` of two different literals) do not have this problem.
+
+## Step 5: CLI as implemented (under review)
+
+- **Command.**
+  `provefix verify --base <rev> --candidate <rev> [--repo <path>] [--test tests/<file>.rs::<name>]...
+  [--timeout <secs>] [--repeat <n>] [--json <path>|-] [--keep-worktrees]`, plus `--help`/`-h` and
+  `--version`/`-V`. Options also accept `--flag=value`. `--repo` defaults to the current directory (the plan
+  had it required); `--timeout` (300 s, per test run) and `--repeat` (2) keep the plan's defaults. The build
+  timeout stays at `run`'s 30 minutes and is not a CLI option. Parsing uses only `std`.
+- **Pipeline** (`cli::pipeline`): resolve both revisions once; select tests; `integrity::check` and
+  `run::execute` both on the resolved commit ids, so a branch that moves during the run cannot split the two
+  analyses; `report::report_with_selection`. The report's `requested` keeps the revisions as typed.
+- **Automatic selection.** Without `--test`, `integrity::changed_tests` selects every `#[test]` the candidate
+  adds or modifies (attributes, signature or body; formatting and comments aside) under `tests/`, in path and
+  name order. `requested.selection` is `automatic` or `explicit`. Tests the discovery cannot see (unparseable
+  files, `#[path]` modules, macro-generated tests) are reported by `integrity::check` as `unchecked`, so the
+  verdict cannot be `evidence_backed`. If nothing is found the run is an `error` (`no_tests_selected`) and a
+  hint names `--test`.
+- **Exit codes:** 0 `evidence_backed`, 1 `failed`, 2 `suspicious`, 3 `inconclusive`, 4 `error`. Invalid
+  usage, an unwritable report and an interruption are also 4. Exit 0 requires differential evidence for every
+  selected test *and* an integrity analysis that covered the whole change with nothing suspicious.
+- **Output.** A short summary on standard output: verdict, resolved commits, each selected test's outcome per
+  side, integrity status with counts, reasons, findings (suspicious and unchecked first, at most 20), warnings,
+  cleanup leftovers with their removal commands, and the explanation. Each finding's message appears once:
+  the `integrity_finding`/`integrity_incomplete` reasons are summarized as a count that refers to the findings
+  list (the JSON report keeps every reason with its full detail). `--json <path>` writes the full report;
+  `--json -` writes it to standard output and moves the summary to standard error.
+- **Report path safety.** `--json <path>` is resolved against the current directory and checked *before*
+  anything runs, and again just before the report is written (a run can take long). Its directory must exist
+  (canonicalized). The path must not be inside the repository path, its top level, its git directory, its
+  common git directory (which holds every linked worktree's administrative directory) or any worktree from
+  `git worktree list`. A link or special file at the path is refused rather than followed. An existing file is
+  replaced only if it is an earlier ProveFix report (JSON with `"schema": "provefix.report"`); anything else is
+  kept and the run does not start (exit 4). The report is written to a new file next to the path
+  (`create_new`, so no existing file or link is opened), synced, then renamed over the path: a link placed
+  there in the meantime is replaced, not followed, and a failed write leaves an earlier report intact. The
+  summary names the report only after it was written.
+- **Interruption.** The CLI installs `run::install_interrupt_handler` and passes the flag to `run`. Ctrl-C or
+  Ctrl-Break kills the running processes, removes the worktrees (even with `--keep-worktrees`), writes the
+  report and exits 4. Tested end to end on Windows by sending Ctrl-Break to the real binary.
+- **Worktree retention.** `--keep-worktrees` keeps both worktrees (still registered and locked) and the build
+  output. The cleanup status is `retained`, a `worktrees_retained` warning is added, and each kept path comes
+  with its removal command. It does not change the verdict.
+
+### Known limitations after Step 5
+
+- Automatic selection only finds tests whose own code changed. A test whose helper changed, an existing test
+  that already covers the bug, or `rstest`/`test_case` cases (libtest names them differently) must be named
+  with `--test`.
+- Report-path races are narrowed, not closed: if a directory on the path is replaced by a link or junction
+  between the final check and the rename, the report can land where that link points. Worktrees created after
+  the final check, and repositories other than the one verified, are not protected. Refusing a link at the
+  path is not tested end to end (creating links on Windows needs extra privileges).
+- Interruption on Unix is implemented (Step 2) but not compiled or tested here; on Windows a process started
+  without a console cannot be sent Ctrl-Break, and the end-to-end test skips in that case.
+- Exit code 4 does not distinguish invalid usage from a failed run; the message on standard error does.
+- The human summary is for people; tools should read the JSON report, whose schema is versioned.

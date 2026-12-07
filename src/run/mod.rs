@@ -81,6 +81,9 @@ pub struct Options {
     /// When set, the run stops: running processes are killed, the worktrees are removed and
     /// [`execute`] returns [`Error::Interrupted`]. See [`install_interrupt_handler`].
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Keep the worktrees and build output instead of removing them (not after an interruption). They stay
+    /// registered and locked in the repository until removed with the commands in the cleanup report.
+    pub keep_worktrees: bool,
 }
 
 impl Options {
@@ -99,6 +102,7 @@ impl Options {
             build_timeout: Duration::from_secs(1800),
             repeat: NonZeroU32::new(2).expect("non-zero"),
             cancel: None,
+            keep_worktrees: false,
         }
     }
 }
@@ -294,7 +298,10 @@ pub fn execute(opts: &Options) -> Result<Execution, Failure> {
     let mut workspace = None;
     let result = run_stages(opts, start, &mut partial, &mut workspace);
     let cleanup_start = Instant::now();
-    let cleanup = workspace.as_mut().map(worktree::Workspace::cleanup);
+    let keep = opts.keep_worktrees && !matches!(result, Err(Error::Interrupted));
+    let cleanup = workspace
+        .as_mut()
+        .map(|w| if keep { w.retain() } else { w.cleanup() });
     let cleanup_time = cleanup_start.elapsed();
     let prepare = match result {
         Ok(prepare) => prepare,
