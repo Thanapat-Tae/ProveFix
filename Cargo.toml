@@ -2,6 +2,14 @@
 name = "provefix"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Differential regression evidence and test integrity findings for Rust integration tests"
+license = "MIT"
+repository = "https://github.com/Thanapat-Tae/ProveFix"
+readme = "README.md"
+keywords = ["cargo", "regression", "testing", "git"]
+categories = ["command-line-utilities", "development-tools::testing"]
+include = ["/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md", "/docs/PLAN.md", "/src/**", "/tests/**"]
 
 [dependencies]
 proc-macro2 = { version = "1", default-features = false }

@@ -169,8 +169,8 @@ reuses a target directory (there is no shared build cache, by design).
 - **Not a sandbox.** Build scripts, procedural macros and tests from the candidate run with the user's rights.
   They can read and write anything the user can, forge libtest's summary line, or rewrite files outside the
   overlay. Tamper detection covers only the overlaid `tests/` tree.
-- **Unix.** The Unix process-group, signal and executable-bit code is not compiled or tested in this Windows
-  environment. A descendant that calls `setsid` leaves the process group and survives. Its open pipes are then
+- **Unix.** CI exercises the process-group, signal and executable-bit behavior on Linux and macOS.
+  A descendant that calls `setsid` leaves the process group and survives. Its open pipes are then
   abandoned after 5 s and the output is marked truncated.
 - **Interruption.**
   - The console handler itself is exercised only manually; the tests drive `Options::cancel` directly.
@@ -517,8 +517,7 @@ The process-tree tests were strengthened: each run records its test's and grandc
 run (the heartbeat file was shared by both runs, so either could satisfy the check, and a grandchild that had not
 yet beaten failed it), every recorded process must end within 10 s, and the interruption watcher gives up after
 300 s. The timeout test's limit is 10 s (was 5 s) so both processes start on a loaded machine. Overlay
-verification checks the executable bit on Unix; that check and its unit test are not compiled in this Windows
-environment.
+verification checks the executable bit on Unix. CI requires this check to pass on Linux and macOS.
 
 ### Re-audit fixes
 
@@ -600,7 +599,7 @@ and `inheriting_a_missing_workspace_entry_is_unresolved`):
   Worktrees created after
   the final check, and repositories other than the one verified, are not protected. Refusing a link at the
   path is not tested end to end (creating links on Windows needs extra privileges).
-- Interruption on Unix is implemented (Step 2) but not compiled or tested here; on Windows a process started
-  without a console cannot be sent Ctrl-Break, and the end-to-end test skips in that case.
+- Unix interruption is exercised in CI. On Windows a process started without a console cannot be sent
+  Ctrl-Break, and the end-to-end test skips in that case.
 - Exit code 4 does not distinguish invalid usage from a failed run; the message on standard error does.
 - The human summary is for people; tools should read the JSON report, whose schema is versioned.
