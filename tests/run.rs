@@ -288,26 +288,42 @@ fn ready_runs(records: &std::path::Path) -> Vec<(u32, u32)> {
     runs
 }
 
+/// Whether process `pid` exists. A query that fails panics: it must never pass for "the process ended".
 fn is_running(pid: u32) -> bool {
     if cfg!(windows) {
         let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
             .expect("run tasklist");
+        assert!(
+            out.status.success(),
+            "tasklist failed for {pid}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
     } else {
-        std::process::Command::new("kill")
+        let out = std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("run kill")
-            .success()
+            .output()
+            .expect("run kill");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Only "no such process" means it is gone; any other failure (no permission, ...) says nothing.
+        assert!(
+            out.status.success() || stderr.to_lowercase().contains("no such process"),
+            "kill -0 {pid} failed: {stderr}"
+        );
+        out.status.success()
     }
 }
 
 /// Exactly `runs` runs started their test and grandchild, every one of those processes ends within a bound,
 /// and no heartbeat moves afterwards.
 fn assert_stopped(records: &std::path::Path, runs: usize) {
+    // The probe must see a process that certainly runs, or its "not running" means nothing.
+    assert!(
+        is_running(std::process::id()),
+        "the process probe cannot see this test process"
+    );
     let ready = ready_runs(records);
     assert_eq!(
         ready.len(),
@@ -352,6 +368,21 @@ fn timeout_kills_the_whole_process_tree() {
         assert!(!attempt.output_truncated);
     }
     assert_stopped(&records, 2);
+}
+
+#[test]
+fn checkout_stopped_before_git_records_it_is_cleaned_up() {
+    // Re-audit: a checkout killed before git registered the worktree was reported as a leftover ("is not a
+    // working tree") and the run root was kept.
+    let case = case(BUGGY, FIXED, &[("tests/regression.rs", REGRESSION)]);
+    let mut opts = case.options(&[("tests/regression.rs", "doubles")]);
+    opts.build_timeout = Duration::ZERO;
+    let failure = run::execute(&opts).expect_err("the checkout timed out");
+    assert!(failure.to_string().contains("did not finish"), "{failure}");
+    let cleanup = failure.partial.cleanup.as_ref().unwrap();
+    assert!(cleanup.leftovers.is_empty(), "{cleanup:?}");
+    assert!(!cleanup.run_root.exists());
+    assert_only_main_worktree(&case.repo);
 }
 
 #[test]

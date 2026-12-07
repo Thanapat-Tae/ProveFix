@@ -354,18 +354,15 @@ fn pipeline(
     (run::execute(&resolved), integrity)
 }
 
-/// Writes the report to `path`: checks the path again, writes a new file next to it, then publishes that file
-/// at the path without ever replacing what is there. An earlier report is first moved aside under a name only
-/// this process uses and checked there; a file that appears at the path meanwhile (a link included) is kept,
-/// and the write fails. A failed write leaves any earlier report in place.
+/// Writes the report to `path`, which must not exist: checks the path again, writes a new file next to it
+/// (`create_new`, which never opens an existing file or follows a link), then publishes that file at the path
+/// without replacing anything. Nothing that exists is ever removed or replaced: a file or link that appears at
+/// either name meanwhile is kept, and the write fails.
 fn write_report(repo: &Path, path: &Path, contents: &str) -> Result<PathBuf, String> {
-    let (target, earlier) = check_report_path(repo, path)?;
+    let target = check_report_path(repo, path)?;
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let pid = std::process::id();
-    let temp = target.with_file_name(format!(".{name}.provefix-{pid}.tmp"));
-    let old = target.with_file_name(format!(".{name}.provefix-{pid}.old"));
+    let temp = target.with_file_name(format!(".{name}.provefix-{}.tmp", std::process::id()));
     let fail = |e: io::Error| format!("cannot write the report to {}: {e}", shown(&target));
-    // `create_new` never opens an existing file or follows a link.
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -375,47 +372,17 @@ fn write_report(repo: &Path, path: &Path, contents: &str) -> Result<PathBuf, Str
         .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all());
     drop(file);
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(fail(e));
-    }
-    // Put a moved file back without replacing anything; if that fails it stays at `old`, and the error says so.
-    let restore = |error: String| {
-        if fs::hard_link(&old, &target).is_ok() {
-            let _ = fs::remove_file(&old);
-            error
-        } else {
-            format!(
-                "{error}; the file that was at the path is now {}",
-                shown(&old)
-            )
-        }
-    };
-    let moved = earlier && fs::rename(&target, &old).is_ok();
-    if moved && !is_report(&old) {
-        let _ = fs::remove_file(&temp);
-        return Err(restore(format!(
-            "--json {} changed while the report was being written and is not a ProveFix report; it was kept",
-            shown(&target)
-        )));
-    }
-    if let Err(e) = publish(&temp, &target, contents) {
-        let _ = fs::remove_file(&temp);
-        let error = if e.kind() == io::ErrorKind::AlreadyExists {
-            format!(
-                "a file appeared at {} while the report was being written; it was kept",
-                shown(&target)
-            )
-        } else {
-            fail(e)
-        };
-        return Err(if moved { restore(error) } else { error });
-    }
+    // `temp` is the file this process created, so removing it removes nothing else.
+    let published = written.and_then(|()| publish(&temp, &target, contents));
     let _ = fs::remove_file(&temp);
-    if moved {
-        let _ = fs::remove_file(&old);
+    match published {
+        Ok(()) => Ok(target),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+            "a file appeared at {} while the report was being written; it was kept",
+            shown(&target)
+        )),
+        Err(e) => Err(fail(e)),
     }
-    Ok(target)
 }
 
 /// Make the complete `temp` file appear at `target`, failing with `AlreadyExists` if anything is there. A hard
@@ -432,6 +399,7 @@ fn publish(temp: &Path, target: &Path, contents: &str) -> io::Result<()> {
                 .and_then(|()| file.sync_all());
             if written.is_err() {
                 drop(file);
+                // Created above by this process.
                 let _ = fs::remove_file(target);
             }
             written
@@ -440,19 +408,10 @@ fn publish(temp: &Path, target: &Path, contents: &str) -> io::Result<()> {
     }
 }
 
-/// A regular file (not a link) holding a ProveFix report.
-fn is_report(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-        && fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|v| v["schema"] == "provefix.report")
-}
-
-/// The absolute path to write the report to, and whether an earlier ProveFix report is there. Refuses a path
-/// inside the repository or any worktree linked to it (working trees and git directories), so a report can
-/// never overwrite a file under verification, and refuses to replace anything but an earlier ProveFix report.
-fn check_report_path(repo: &Path, path: &Path) -> Result<(PathBuf, bool), String> {
+/// The absolute path to write the report to. Refuses a path inside the repository or any worktree linked to it
+/// (working trees and git directories), so a report can never overwrite a file under verification, and
+/// refuses a path where anything exists: reports are never replaced.
+fn check_report_path(repo: &Path, path: &Path) -> Result<PathBuf, String> {
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
     let path = cwd.join(path);
@@ -476,27 +435,22 @@ fn check_report_path(repo: &Path, path: &Path) -> Result<(PathBuf, bool), String
             ));
         }
     }
-    // A link at the path is refused rather than followed, so the check above covers where the report goes.
+    // Nothing at the path is replaced or followed, so the check above covers where the report goes.
     if let Ok(meta) = fs::symlink_metadata(&target) {
         let shown_target = shown(&target);
-        if meta.is_dir() {
-            return Err(format!("--json {shown_target} is a directory"));
-        }
-        if !meta.is_file() {
-            return Err(format!(
-                "--json {shown_target} is a link or special file; give the path of a regular file"
-            ));
-        }
-        // Only an earlier report is replaced: anything else at the path is kept.
-        if !is_report(&target) {
-            return Err(format!(
-                "--json {shown_target} already exists and is not a ProveFix report; remove it or choose another \
-                 path"
-            ));
-        }
-        return Ok((target, true));
+        let what = if meta.is_dir() {
+            "is a directory"
+        } else if meta.is_file() {
+            "already exists"
+        } else {
+            "is a link or special file"
+        };
+        return Err(format!(
+            "--json {shown_target} {what}; ProveFix never replaces an existing file. Remove it or choose \
+             another path"
+        ));
     }
-    Ok((target, false))
+    Ok(target)
 }
 
 /// A path for display, without the `\\?\` prefix that `fs::canonicalize` adds to drive paths on Windows.

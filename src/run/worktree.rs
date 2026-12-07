@@ -108,10 +108,7 @@ impl Workspace {
         cancel: Cancel,
     ) -> Result<PathBuf, Error> {
         let path = self.root.join(name);
-        let reason = format!(
-            "provefix run {}",
-            self.root.file_name().unwrap_or_default().to_string_lossy()
-        );
+        let reason = self.lock_reason();
         let hooks = format!("core.hooksPath={}", self.hooks);
         let config = [
             "-c",
@@ -128,7 +125,8 @@ impl Workspace {
         let args = ["worktree", "add", "--detach", "--lock", "--reason", &reason];
         let mut cmd = diff::git_command(&self.repo);
         cmd.args(config).args(args).arg(&path).arg(commit.as_str());
-        // Recorded first: a checkout that is killed leaves a registered, partial worktree for cleanup.
+        // Recorded first: a checkout that is killed or fails can leave a partial worktree, registered or not;
+        // cleanup finds out which.
         self.worktrees.push(path.clone());
         let context = || format!("cannot check out the {name} worktree");
         let out = process::run(&mut cmd, timeout, GIT_OUTPUT_LIMIT, cancel).map_err(|source| {
@@ -150,18 +148,14 @@ impl Workspace {
                     format!("`git worktree add` did not finish within {timeout:?}"),
                 ),
             }),
-            exit => {
-                // git removed what it created when it failed on its own.
-                self.worktrees.pop();
-                Err(Error::Diff(diff::Error::Git {
-                    command: format!("git {}", args.join(" ")),
-                    code: match exit {
-                        Exit::Code(code) => Some(code),
-                        _ => None,
-                    },
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                }))
-            }
+            exit => Err(Error::Diff(diff::Error::Git {
+                command: format!("git {}", args.join(" ")),
+                code: match exit {
+                    Exit::Code(code) => Some(code),
+                    _ => None,
+                },
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })),
         }
     }
 
@@ -170,33 +164,34 @@ impl Workspace {
     pub(crate) fn cleanup(&mut self) -> CleanupReport {
         self.cleaned = true;
         let mut leftovers = Vec::new();
-        for path in self.worktrees.drain(..).rev() {
-            let attempt = || {
-                let out = diff::git_command(&self.repo)
-                    .args(["worktree", "remove", "--force", "--force"])
-                    .arg(&path)
-                    .output()?;
-                if out.status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(
-                        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-                    ))
-                }
-            };
-            if let Err(e) = retry(attempt) {
-                leftovers.push(Leftover {
-                    remedy: format!(
-                        "git -C \"{}\" worktree remove --force --force \"{}\"",
-                        self.repo.display(),
-                        path.display()
-                    ),
-                    path,
-                    error: e.to_string(),
-                });
+        let mut cut_short = false;
+        for path in std::mem::take(&mut self.worktrees).into_iter().rev() {
+            if self.git_remove(&path).is_ok() {
+                continue;
             }
+            // A complete `.git` file: a registered worktree whose files a killed process may still hold briefly.
+            let linked =
+                fs::read_to_string(path.join(".git")).is_ok_and(|t| t.starts_with("gitdir:"));
+            cut_short |= !linked;
+            if linked && retry(|| self.git_remove(&path)).is_ok() {
+                continue;
+            }
+            // Otherwise the checkout was stopped before it finished registering, or git still refuses. Its record
+            // (if any) is removed below; its files go with the run root.
         }
-        if leftovers.is_empty()
+        if let Err(e) = self.remove_records(cut_short, &mut leftovers) {
+            leftovers.push(Leftover {
+                path: self.repo.clone(),
+                error: format!("cannot read git's worktree records: {e}"),
+                remedy: format!(
+                    "check `git -C \"{}\" worktree list` for worktrees under \"{}\"",
+                    self.repo.display(),
+                    self.root.display()
+                ),
+            });
+        }
+        // Records that git did not finish do not point into the root, so they do not keep it.
+        if leftovers.iter().all(|l| !l.path.starts_with(&self.root))
             && let Err(e) = retry(|| fs::remove_dir_all(&self.root))
             && self.root.exists()
         {
@@ -211,6 +206,76 @@ impl Workspace {
             leftovers,
             retained: false,
         }
+    }
+
+    fn git_remove(&self, path: &Path) -> io::Result<()> {
+        let out = diff::git_command(&self.repo)
+            .args(["worktree", "remove", "--force", "--force"])
+            .arg(path)
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ))
+        }
+    }
+
+    /// The `--reason` this run locks its worktrees with. Git writes it to the record's `locked` file right after
+    /// creating the record, and it names this run's unique root, so no other run's record carries it.
+    fn lock_reason(&self) -> String {
+        format!(
+            "provefix run {}",
+            self.root.file_name().unwrap_or_default().to_string_lossy()
+        )
+    }
+
+    /// Remove git's records (`<common git dir>/worktrees/<id>`) that `git worktree remove` left: those locked
+    /// with this run's reason are this run's own. If a checkout was cut short, a record git had only begun
+    /// (no `gitdir`, and a `locked` file missing or holding only the start of the reason) may be this run's or
+    /// one another run is creating right now: it is reported, never removed.
+    fn remove_records(&self, cut_short: bool, leftovers: &mut Vec<Leftover>) -> io::Result<()> {
+        let common = diff::git_stdout(&self.repo, &["rev-parse", "--git-common-dir"])
+            .map_err(io::Error::other)?;
+        let common = String::from_utf8(common).map_err(io::Error::other)?;
+        let records = self.repo.join(common.trim()).join("worktrees");
+        let entries = match fs::read_dir(&records) {
+            Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let reason = self.lock_reason();
+        for entry in entries {
+            let record = entry.path();
+            let locked = fs::read_to_string(record.join("locked")).ok();
+            if locked.as_deref().map(str::trim) == Some(reason.as_str()) {
+                if let Err(e) = fs::remove_dir_all(&record) {
+                    leftovers.push(Leftover {
+                        error: e.to_string(),
+                        remedy: format!("delete the directory \"{}\"", record.display()),
+                        path: record,
+                    });
+                }
+            } else if cut_short
+                && !record.join("gitdir").exists()
+                && locked.is_none_or(|l| reason.starts_with(l.trim_end()))
+            {
+                leftovers.push(Leftover {
+                    error:
+                        "git was stopped while recording a worktree; this record may be this run's"
+                            .to_owned(),
+                    remedy: format!(
+                        "delete the directory \"{}\" unless another ProveFix run is in progress",
+                        record.display()
+                    ),
+                    path: record,
+                });
+            }
+        }
+        // Git removes the `worktrees` directory once it is empty; so does this, and only then.
+        let _ = fs::remove_dir(&records);
+        Ok(())
     }
 
     /// Keep this run's worktrees and root for inspection, and say how to remove them later.
@@ -275,4 +340,78 @@ fn retry(mut attempt: impl FnMut() -> io::Result<()>) -> io::Result<()> {
         result = attempt();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh repository in a unique temporary directory.
+    fn repo(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("provefix-worktree-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = diff::git_command(&dir)
+            .args(["init", "--quiet", "--template="])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        dir
+    }
+
+    /// A record as git leaves it when stopped while registering a worktree at `<root>/baseline`.
+    fn stopped_record(repo: &Path, locked: Option<&str>) -> PathBuf {
+        let record = repo.join(".git").join("worktrees").join("baseline");
+        fs::create_dir_all(&record).unwrap();
+        if let Some(locked) = locked {
+            fs::write(record.join("locked"), locked).unwrap();
+        }
+        record
+    }
+
+    #[test]
+    fn cleanup_removes_this_runs_unfinished_record() {
+        let repo = repo("own");
+        let mut workspace = Workspace::create(&repo).unwrap();
+        let record = stopped_record(&repo, Some(&format!("{}\n", workspace.lock_reason())));
+        workspace.worktrees.push(workspace.root.join("baseline"));
+        let report = workspace.cleanup();
+        assert!(report.leftovers.is_empty(), "{report:?}");
+        assert!(!record.exists());
+        assert!(!repo.join(".git").join("worktrees").exists());
+        assert!(!report.run_root.exists());
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn cleanup_reports_a_record_it_cannot_attribute() {
+        // Stopped before the lock reason was written: it could be another run's record in the making.
+        for locked in [None, Some(""), Some("provefix ru")] {
+            let repo = repo("unattributed");
+            let mut workspace = Workspace::create(&repo).unwrap();
+            let record = stopped_record(&repo, locked);
+            workspace.worktrees.push(workspace.root.join("baseline"));
+            let report = workspace.cleanup();
+            assert_eq!(report.leftovers.len(), 1, "{locked:?} {report:?}");
+            assert_eq!(report.leftovers[0].path, record);
+            assert!(record.exists(), "never removed");
+            // The record does not point into the run root, so the root is removed.
+            assert!(!report.run_root.exists());
+            fs::remove_dir_all(&repo).unwrap();
+        }
+    }
+
+    #[test]
+    fn cleanup_leaves_other_records_alone() {
+        // Another run's complete record, and (no checkout of this run was cut short) an unfinished one.
+        let repo = repo("other");
+        let mut workspace = Workspace::create(&repo).unwrap();
+        let other = stopped_record(&repo, Some("provefix run 1-2-3\n"));
+        fs::write(other.join("gitdir"), "/elsewhere/baseline/.git\n").unwrap();
+        let report = workspace.cleanup();
+        assert!(report.leftovers.is_empty(), "{report:?}");
+        assert!(other.exists());
+        fs::remove_dir_all(&repo).unwrap();
+    }
 }

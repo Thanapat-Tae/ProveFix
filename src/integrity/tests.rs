@@ -899,6 +899,8 @@ shared = { workspace = true }
 outside = { path = "../elsewhere" }
 escapes = { path = "helper/../../elsewhere" }
 absolute = { path = "C:/elsewhere" }
+rooted = { path = "/elsewhere" }
+unc = { path = '\\server\share' }
 registry = "1"
 dotted = { path = "helper/../helper2/./" }
 odd = { path = 3 }
@@ -906,23 +908,36 @@ odd = { path = 3 }
 winhelp = { path = 'win\help' }
 [workspace.dependencies]
 shared = { path = "crates/shared" }
+[patch.crates-io]
+inside = { path = "vendor/inside" }
+patched = { path = "../patched" }
+[replace]
+"old:1.0.0" = { path = "D:/old" }
 "#
     .parse()
     .unwrap();
+    let (dirs, unresolved) = path_dependencies(&manifest, "dev-dependencies");
     assert_eq!(
-        path_dependencies(&manifest, "dev-dependencies"),
-        (
-            BTreeSet::from([
-                "crates/shared".to_owned(),
-                "helper2".to_owned(),
-                "testutil".to_owned(),
-                "win/help".to_owned()
-            ]),
-            BTreeSet::from(["odd".to_owned()])
-        )
+        dirs,
+        BTreeSet::from([
+            "crates/shared".to_owned(),
+            "helper2".to_owned(),
+            "testutil".to_owned(),
+            "win/help".to_owned()
+        ])
+    );
+    // Independent re-audit: code outside the commits is never silently excluded.
+    assert_eq!(
+        unresolved.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["absolute", "escapes", "odd", "outside", "rooted", "unc"]
     );
     assert_eq!(
         path_dependencies(&manifest, "dependencies").0,
         BTreeSet::from(["crates/core".to_owned()])
+    );
+    let (_, patches) = path_dependencies(&manifest, "patch");
+    assert_eq!(
+        patches.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["old:1.0.0", "patched"]
     );
 }

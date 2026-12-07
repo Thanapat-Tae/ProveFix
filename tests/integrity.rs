@@ -250,3 +250,30 @@ fn bad_revision_is_reported_as_an_unchecked_analysis() {
         findings[0].message
     );
 }
+
+#[test]
+fn helper_directory_reached_through_a_symbolic_link_is_unresolved() {
+    // Re-audit: a tracked symbolic link can point a path dev-dependency at code outside the commits. The
+    // link is matched case-insensitively, as Cargo resolves the name on Windows and macOS.
+    let mut repo = FixtureRepo::with_crate();
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\ntestutil = { path = \"Vendor/testutil\" }\n";
+    repo.write("Cargo.toml", manifest);
+    repo.commit("baseline");
+    let target = repo.hash_blob("../../elsewhere");
+    repo.stage_entry("120000", &target, b"vendor")
+        .stage_only("tests/regression.rs", ONE_CHECK);
+    repo.commit_index("candidate");
+    let findings = check(&repo);
+    let unresolved: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.code == "dev_dependency_unresolved")
+        .collect();
+    assert_eq!(unresolved.len(), 1, "{findings:?}");
+    assert!(
+        unresolved[0]
+            .message
+            .contains("`vendor` is a symbolic link"),
+        "{}",
+        unresolved[0].message
+    );
+}

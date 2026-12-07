@@ -412,7 +412,7 @@ fn report_path_in_a_linked_worktree_is_refused() {
 }
 
 #[test]
-fn report_replaces_only_an_earlier_report() {
+fn report_never_replaces_an_existing_file() {
     let repo = repo(
         &[("src/lib.rs", BUGGY)],
         &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
@@ -425,16 +425,15 @@ fn report_replaces_only_an_earlier_report() {
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("is not a ProveFix report"),
+            .contains("already exists; ProveFix never replaces an existing file"),
         "refused"
     );
     assert!(out.stdout.is_empty());
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "{\"mine\": true}");
 
-    // An earlier report is replaced, and no temporary file is left next to it.
-    let report = report_path(&repo, "replaced.json");
-    assert_eq!(verify_to(&repo, &report).status.code(), Some(0));
-    let first: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    // A new path is written, and no temporary file is left next to it. An earlier report is not replaced
+    // either (re-audit: replacing one needed a backup name that could collide with an unrelated file).
+    let report = report_path(&repo, "report.json");
     let out = verify_to(&repo, &report);
     assert_eq!(
         out.status.code(),
@@ -442,9 +441,12 @@ fn report_replaces_only_an_earlier_report() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let second: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
-    assert_eq!(first["schema"], "provefix.report");
-    assert_eq!(second["verdict"], "evidence_backed");
+    let first = std::fs::read(&report).unwrap();
+    let parsed: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(parsed["verdict"], "evidence_backed");
+    let again = verify_to(&repo, &report);
+    assert_eq!(again.status.code(), Some(4));
+    assert_eq!(std::fs::read(&report).unwrap(), first);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("report: "), "{stdout}");
     assert!(!stdout.contains(r"\\?\"), "{stdout}");
@@ -679,11 +681,57 @@ fn changed_test_helper_crate_makes_the_analysis_incomplete() {
     for spelling in ["testutil", "testutil/../testutil", "./testutil/"] {
         changed_test_helper_crate(spelling);
     }
+    // Re-audit: where file names are case-insensitive, Cargo resolves `Testutil` to `testutil/`.
+    if cfg!(any(windows, target_os = "macos")) {
+        changed_test_helper_crate("Testutil");
+    }
+}
+
+#[test]
+fn dev_dependency_outside_the_commits_makes_the_analysis_incomplete() {
+    // Re-audit: a helper outside the repository is live code that neither commit contains; both runs use it
+    // as it is on disk, so its checks can vanish without any change to the verified commits.
+    let test = "#[test]\nfn doubles() {\n    exthelper::check(fixture::double(3));\n    assert_eq!(fixture::double(1), 2);\n}\n";
+    for spelling in ["absolute", "relative"] {
+        let mut repo = FixtureRepo::with_crate();
+        let helper = repo.path().parent().unwrap().join("exthelper");
+        std::fs::create_dir_all(helper.join("src")).unwrap();
+        std::fs::write(
+            helper.join("Cargo.toml"),
+            "[package]\nname = \"exthelper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        // The helper's check was emptied outside the commits.
+        std::fs::write(helper.join("src/lib.rs"), "pub fn check(_: u32) {}\n").unwrap();
+        let path = if spelling == "absolute" {
+            helper.to_str().unwrap().replace('\\', "/")
+        } else {
+            "../exthelper".to_owned()
+        };
+        let manifest = format!(
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nexthelper = {{ path = \"{path}\" }}\n"
+        );
+        repo.write("Cargo.toml", &manifest)
+            .write("src/lib.rs", BUGGY);
+        repo.commit("baseline");
+        repo.write("src/lib.rs", FIXED)
+            .write("tests/regression.rs", test);
+        repo.commit("candidate");
+        let run = verify(&repo, &[]);
+        assert_eq!(run.code, 3, "{spelling}\n{}\n{}", run.stdout, run.stderr);
+        assert_eq!(run.json["verification"]["integrity"], "incomplete");
+        assert!(
+            run.stdout
+                .contains("[unchecked] analysis dev_dependency_unresolved"),
+            "{}",
+            run.stdout
+        );
+    }
 }
 
 fn changed_test_helper_crate(spelling: &str) {
     let manifest = format!(
-        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"testutil\"]\n\n[dev-dependencies]\ntestutil = {{ path = \"{spelling}\" }}\n"
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"{spelling}\"]\n\n[dev-dependencies]\ntestutil = {{ path = \"{spelling}\" }}\n"
     );
     let checks =
         "pub fn check_double(f: fn(u32) -> u32) {\n    assert_eq!(f(3), 6, \"double(3)\");\n}\n";
@@ -716,7 +764,11 @@ fn changed_test_helper_crate(spelling: &str) {
         run.stdout
     );
     // The execution evidence is still reported as it happened.
-    assert!(run.stdout.contains("baseline: failed   candidate: passed"));
+    assert!(
+        run.stdout.contains("baseline: failed   candidate: passed"),
+        "{spelling}\n{}",
+        run.stdout
+    );
 }
 
 #[test]
@@ -827,6 +879,40 @@ fn report_never_replaces_a_file_created_while_it_is_written() {
         }
     }
     assert!(raced > 0, "the write window was never hit in 6 trials");
+}
+
+#[test]
+fn report_never_removes_files_next_to_it() {
+    // Re-audit: replacing an earlier report moved it to `.<name>.provefix-<pid>.old`, deleting an unrelated
+    // file there. No existing file is replaced now, and files at the names ProveFix derives are kept.
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let target = report_path(&repo, "planted.json");
+    let earlier = "{\"schema\": \"provefix.report\"}";
+    std::fs::write(&target, earlier).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .args(verify_args(&repo, target.to_str().unwrap()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let planted: Vec<PathBuf> = ["old"]
+        .iter()
+        .map(|ext| target.with_file_name(format!(".planted.json.provefix-{pid}.{ext}")))
+        .collect();
+    for path in &planted {
+        std::fs::write(path, "unrelated").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), earlier);
+    for path in &planted {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "unrelated");
+    }
 }
 
 #[test]

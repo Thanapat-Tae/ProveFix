@@ -131,35 +131,51 @@ fn analyze(
     }
 
     // Only tests/ is overlaid, so test helpers in other crates differ between the two runs and are not
-    // analyzed: a change to them makes the analysis incomplete.
+    // analyzed: a change to them makes the analysis incomplete. A dev-dependency (or patch) whose code is not
+    // in the commits, or cannot be placed in them, makes it incomplete whether or not anything changed.
     let mut helper_dirs = BTreeSet::new();
     let mut code_dirs = BTreeSet::new();
-    let mut unresolved = BTreeSet::new();
+    let mut unresolved = BTreeMap::new();
     for commit in [&base, &cand] {
         if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
             && let Ok(table) = text.parse::<toml::Table>()
         {
             let (dirs, bad) = path_dependencies(&table, "dev-dependencies");
+            for dir in &dirs {
+                if let Some(link) = linked_component(repo, commit, dir)? {
+                    unresolved.insert(
+                        dir.clone(),
+                        format!("`{link}` is a symbolic link in commit {}", commit.as_str()),
+                    );
+                }
+            }
             helper_dirs.extend(dirs);
             unresolved.extend(bad);
+            unresolved.extend(path_dependencies(&table, "patch").1);
             code_dirs.extend(path_dependencies(&table, "dependencies").0);
         }
     }
-    for name in &unresolved {
+    for (name, reason) in &unresolved {
         out.unchecked(
             "dev_dependency_unresolved",
             Some("Cargo.toml"),
             format!(
-                "The path of dev-dependency `{name}` could not be resolved, so changes to it cannot be detected; \
-                 review it by hand."
+                "The code of path dependency `{name}` cannot be placed in the verified commits ({reason}). Both \
+                 runs may use code that is not part of either commit, and it is not analyzed; review it by hand."
             ),
         );
     }
-    let helper_dirs: Vec<&String> = helper_dirs.difference(&code_dirs).collect();
+    // Case-insensitive: Cargo resolves `Helper` to `helper/` on Windows and macOS. Over-matching only makes the
+    // analysis incomplete.
+    let helper_dirs: Vec<String> = helper_dirs
+        .difference(&code_dirs)
+        .map(|d| d.to_lowercase())
+        .collect();
     for change in changes.iter().filter(|c| c.kind != PathKind::Test) {
+        let lower = change.path.to_lowercase();
         if let Some(dir) = helper_dirs
             .iter()
-            .find(|d| change.path.starts_with(&format!("{d}/")))
+            .find(|d| lower.starts_with(&format!("{d}/")))
         {
             out.unchecked(
                 "test_helper_changed",
@@ -245,49 +261,60 @@ fn analyze(
     Ok(())
 }
 
-/// Repository-relative directories of the path dependencies in a manifest's `kind` tables (top level and
-/// `[target.*]`), following `workspace = true` to `[workspace.dependencies]`, and the names of those whose
-/// `path` is not a string. Paths are normalized lexically (`.` and `..`, as Cargo joins them). Paths that
-/// leave the repository, or are absolute, are skipped: each commit is checked out in a temporary directory,
-/// and the commits cannot change what is outside it.
-fn path_dependencies(manifest: &toml::Table, kind: &str) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut tables: Vec<&toml::Table> = manifest
-        .get(kind)
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .collect();
-    for platform in manifest
-        .get("target")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flat_map(|t| t.values())
-    {
-        tables.extend(platform.get(kind).and_then(toml::Value::as_table));
+/// The path dependencies in a manifest's `kind` tables (top level and `[target.*]`; for `"patch"`, every
+/// `[patch.*]` table and `[replace]`), following `workspace = true` to `[workspace.dependencies]`: the
+/// repository-relative directories, normalized lexically (`.` and `..`, as Cargo joins them), and the names of
+/// those that cannot be placed in the repository, with the reason. A path that is absolute or leaves the
+/// repository names code outside the commits, which both runs may use as it is on disk.
+fn path_dependencies(
+    manifest: &toml::Table,
+    kind: &str,
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let table = toml::Value::as_table;
+    let mut tables: Vec<&toml::Table> = Vec::new();
+    if kind == "patch" {
+        tables.extend(
+            manifest
+                .get("patch")
+                .and_then(table)
+                .into_iter()
+                .flat_map(|t| t.values())
+                .filter_map(table),
+        );
+        tables.extend(manifest.get("replace").and_then(table));
+    } else {
+        tables.extend(manifest.get(kind).and_then(table));
+        for platform in manifest
+            .get("target")
+            .and_then(table)
+            .into_iter()
+            .flat_map(|t| t.values())
+        {
+            tables.extend(platform.get(kind).and_then(table));
+        }
     }
     let workspace = manifest
         .get("workspace")
         .and_then(|w| w.get("dependencies"));
     let mut dirs = BTreeSet::new();
-    let mut unresolved = BTreeSet::new();
+    let mut unresolved = BTreeMap::new();
     for (name, dep) in tables.iter().flat_map(|t| t.iter()) {
         let dep = if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
             workspace.and_then(|w| w.get(name)).unwrap_or(dep)
         } else {
             dep
         };
-        let path = match dep.get("path") {
+        let raw = match dep.get("path") {
             None => continue,
-            Some(toml::Value::String(path)) => path.replace('\\', "/"),
+            Some(toml::Value::String(path)) => path,
             Some(_) => {
-                unresolved.insert(name.clone());
+                unresolved.insert(name.clone(), "its `path` is not a string".to_owned());
                 continue;
             }
         };
-        if path.starts_with('/') || path.contains(':') {
-            continue;
-        }
+        let path = raw.replace('\\', "/");
         let mut parts: Vec<&str> = Vec::new();
-        let mut outside = false;
+        let mut outside = path.starts_with('/') || path.contains(':');
         for part in path.split('/') {
             match part {
                 "" | "." => {}
@@ -295,11 +322,50 @@ fn path_dependencies(manifest: &toml::Table, kind: &str) -> (BTreeSet<String>, B
                 _ => parts.push(part),
             }
         }
-        if !outside && !parts.is_empty() {
+        if outside {
+            unresolved.insert(
+                name.clone(),
+                format!("its path `{raw}` is absolute or leaves the repository"),
+            );
+        } else if !parts.is_empty() {
             dirs.insert(parts.join("/"));
         }
     }
     (dirs, unresolved)
+}
+
+/// The first component of `dir` that is a symbolic link in `commit`, matching names case-insensitively (as
+/// Cargo resolves them on Windows and macOS). A link can point outside the repository. `None` if no component
+/// is a link, including when `dir` does not exist in the commit.
+fn linked_component(repo: &Path, commit: &CommitId, dir: &str) -> Result<Option<String>, String> {
+    let mut trees = vec![(commit.as_str().to_owned(), String::new())];
+    for part in dir.split('/') {
+        let mut next = Vec::new();
+        for (tree, prefix) in &trees {
+            let listing = diff::git_stdout(repo, &["ls-tree", "-z", tree.as_str()])
+                .map_err(|e| e.to_string())?;
+            for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+                let record = String::from_utf8_lossy(record);
+                let Some((meta, name)) = record.split_once('\t') else {
+                    continue;
+                };
+                if name.to_lowercase() != part.to_lowercase() {
+                    continue;
+                }
+                let path = format!("{prefix}{name}");
+                let mut fields = meta.split(' ');
+                match (fields.next(), fields.nth(1)) {
+                    (Some("120000"), _) => return Ok(Some(path)),
+                    (Some("040000"), Some(object)) => {
+                        next.push((object.to_owned(), format!("{path}/")))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        trees = next;
+    }
+    Ok(None)
 }
 
 fn is_rust(path: &str) -> bool {

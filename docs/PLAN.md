@@ -79,7 +79,13 @@ in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` 
      runs as a process tree like the builds: the build timeout and interruption kill it, and a killed checkout
      is removed with the other worktrees.
    - Cleanup removes only those recorded paths, with `git worktree remove --force --force <path>`, and then deletes
-     the run root.
+     the run root. A checkout killed partway can leave anything from nothing to a complete worktree: git's
+     records (`<common git dir>/worktrees/<id>`) that still carry this run's lock reason (it names the
+     run-unique root) are removed directly, since `git worktree remove` refuses a worktree whose `.git` file
+     was never written. A record git had only begun (no `gitdir`, lock reason missing or partial) cannot be
+     told apart from one another run is creating at that moment: it is reported with its removal command,
+     never removed. Leftovers that do not point into the run root do not keep it. Checked by a sweep of
+     checkout timeouts from 85 ms to 160 ms (228 runs, all clean) and by unit tests for each kind of record.
    - **No global `git worktree prune`.**
    - If removal still fails, the path and the exact manual command are reported.
 
@@ -313,10 +319,13 @@ reuses a target directory (there is no shared build cache, by design).
   Outside `tests/` (only `tests/` is overlaid, so everything else may differ between the two runs):
   `test_helper_changed`, a file changed under a path dev-dependency of the root package that is not also a
   normal dependency (a test-utility crate; `workspace = true` is followed; paths are normalized lexically, so
-  `helper/../helper` is `helper`), `dev_dependency_unresolved`, a path dev-dependency whose `path` is not a
-  string, and `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` (also per
-  target). Paths that leave the repository or are absolute are skipped: each commit is checked out in a
-  temporary directory, so the commits cannot change what such a path names. Gaps in a target are reported only when the
+  `helper/../helper` is `helper`, and matched case-insensitively, as Cargo resolves `Helper` to `helper/` on
+  Windows and macOS), `dev_dependency_unresolved`, a path dev-dependency, `[patch]` or `[replace]` entry whose
+  code cannot be placed in the commits (a path that is absolute or leaves the repository, a `path` that is not
+  a string, or a directory reached through a symbolic link tracked in the commit), and
+  `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` (also per target).
+  `dev_dependency_unresolved` is reported whether or not anything changed: such code is live on disk, outside
+  both commits, so the runs can use checks that neither commit contains. Gaps in a target are reported only when the
   target changed or is selected: an untouched target cannot hide a change. Informational gaps: a source file
   that does not parse (`source_not_analyzed`), a Rust file under `tests/` that no target reaches
   (`unreached_test_file_changed`), an added test data file (`test_data_added`).
@@ -342,7 +351,9 @@ Inconclusive rather than suspicious, but still a cost to legitimate code (pinned
   `thread::spawn(|| ..)`), async blocks or `#[cfg(..)]` statements, or a test whose checks move there:
   `checks_may_not_run`;
 - any change to the root `[dev-dependencies]` (even a version bump), and any change to a path
-  dev-dependency: `dev_dependencies_changed`, `test_helper_changed`.
+  dev-dependency: `dev_dependencies_changed`, `test_helper_changed`;
+- every run of a project with a path dev-dependency, `[patch]` or `[replace]` outside the repository (a
+  sibling checkout, a vendored directory elsewhere): `dev_dependency_unresolved`.
 
 ### Known false negatives (weakening not flagged suspicious)
 
@@ -430,16 +441,14 @@ by `removed_nan_self_check_is_a_removed_assertion` (CLI) and unit tests.
   anything runs, and again just before the report is written (a run can take long). Its directory must exist
   (canonicalized). The path must not be inside the repository path, its top level, its git directory, its
   common git directory (which holds every linked worktree's administrative directory) or any worktree from
-  `git worktree list`. A link or special file at the path is refused rather than followed. An existing file is
-  replaced only if it is an earlier ProveFix report (JSON with `"schema": "provefix.report"`); anything else is
-  kept and the run does not start (exit 4). The report is written to a new file next to the path
-  (`create_new`, so no existing file or link is opened) and synced. It is then published without replacing
-  anything: a hard link to the path, which fails if anything is there (where hard links are unsupported, a
-  `create_new` copy). An earlier report is first renamed to a name only this process uses and checked again
-  there; if it is no longer a report, it is put back. A file or link that appears at the path while the report
-  is written is therefore kept, and the run exits 4 (tested end to end: a second process creates a file at the
-  path as soon as the temporary file exists). A failed write leaves an earlier report in place. The summary
-  names the report only after it was written. With `--json -`, a report that cannot be written to standard
+  `git worktree list`. **Nothing that exists is replaced or removed:** if anything is at the path (a file,
+  an earlier report, a directory, a link), the run does not start (exit 4). The report is written to a new
+  file next to the path, `.<name>.provefix-<pid>.tmp` (`create_new`, so an existing file or link there makes
+  the write fail instead), synced, then published without replacing anything: a hard link to the path, which
+  fails if anything is there (where hard links are unsupported, a `create_new` copy). The temporary file,
+  which this process created, is then removed. A file or link that appears at the path while the report is
+  written is therefore kept, and the run exits 4 (tested end to end: a second process creates a file at the
+  path as soon as the temporary file exists). The summary names the report only after it was written. With `--json -`, a report that cannot be written to standard
   output (a closed pipe) is an error: exit 4.
 - **Interruption.** The CLI installs `run::install_interrupt_handler` and passes the flag to `run`. Ctrl-C or
   Ctrl-Break kills the running processes, removes the worktrees (even with `--keep-worktrees`), writes the
@@ -479,15 +488,29 @@ yet beaten failed it), every recorded process must end within 10 s, and the inte
 verification checks the executable bit on Unix; that check and its unit test are not compiled in this Windows
 environment.
 
+### Re-audit fixes
+
+The re-audit of `5803a3f` confirmed the five fixes above and found five more defects. The guarantees were
+fixed rather than the single reproductions; each regression test failed on `5803a3f` and passes now (the PID
+probe defect depends on the environment and has no failing-before test).
+
+| Finding | Before | After | Test |
+|---|---|---|---|
+| A dev-dependency with an absolute path, or a relative path leaving the repository, was skipped: both runs used live helper code outside the commits | `evidence_backed`, `integrity_checked: true` | `inconclusive` (`dev_dependency_unresolved`); also `[patch]`/`[replace]` paths and helper directories reached through a tracked symbolic link | `dev_dependency_outside_the_commits_makes_the_analysis_incomplete`, `helper_directory_reached_through_a_symbolic_link_is_unresolved`, `finds_path_dev_dependencies` |
+| Path case: manifest `Testutil`, directory `testutil/` (Cargo resolves it on Windows) | `evidence_backed` | `inconclusive` (`test_helper_changed`) | `changed_test_helper_crate_makes_the_analysis_incomplete` (Windows and macOS) |
+| Replacing an earlier report moved it to `.<name>.provefix-<pid>.old`, deleting a file already there | unrelated file deleted, exit 0 | existing destinations are refused; nothing is replaced | `report_never_removes_files_next_to_it`, `report_never_replaces_an_existing_file` |
+| A checkout timed out before git registered the worktree: reported `is not a working tree`, run root kept | leftover, root kept | clean | `checkout_stopped_before_git_records_it_is_cleaned_up`, `cleanup_*` unit tests |
+| The test's PID probe took a failed `tasklist` query as "process ended" | false pass possible | a failed query panics, and the probe must first see the test's own process | (test helper) |
+
 ### Known limitations after Step 5
 
 - Automatic selection only finds tests whose own code changed. A test whose helper changed, an existing test
   that already covers the bug, or `rstest`/`test_case` cases (libtest names them differently) must be named
   with `--test`.
-- Report-path races are narrowed, not closed: a file at the path is never replaced, but if a directory on the
-  path is replaced by a link or junction between the final check and the write, the report can land where that
-  link points. Replacing an earlier report moves it aside and back; a process that removes or renames files in
-  the report directory at that moment can leave it under its set-aside name (the error names it). Worktrees created after
+- Report-path races are narrowed, not closed: no existing file is ever replaced or removed, but if a directory
+  on the path is replaced by a link or junction between the final check and the write, the report can land
+  where that link points. Re-running with the same `--json` path fails until the earlier report is removed.
+  Worktrees created after
   the final check, and repositories other than the one verified, are not protected. Refusing a link at the
   path is not tested end to end (creating links on Windows needs extra privileges).
 - Interruption on Unix is implemented (Step 2) but not compiled or tested here; on Windows a process started
