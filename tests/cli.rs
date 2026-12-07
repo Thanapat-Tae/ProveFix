@@ -624,6 +624,27 @@ fn assertions_made_unreachable_are_not_counted() {
 }
 
 #[test]
+fn assertion_after_a_compiled_out_return_is_counted() {
+    // Independent audit finding 1: the `return` is compiled out, so the second check ran on the baseline.
+    let base = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n    #[cfg(any())]\n    return;\n    assert_eq!(fixture::double(0), 0);\n}\n";
+    let half_fixed = "pub fn double(x: u32) -> u32 {\n    if x == 3 { 6 } else { x + 1 }\n}\n";
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/regression.rs", base)],
+        &[
+            ("src/lib.rs", half_fixed),
+            ("tests/regression.rs", ONE_CHECK),
+        ],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 2, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("[suspicious] IR3 assertions_reduced"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn removed_nan_self_check_is_a_removed_assertion() {
     let base_test = "#[test]\nfn ratio_is_a_number() {\n    let r = fixture::ratio(0.0, 0.0);\n    assert!(r == r);\n    assert_eq!(fixture::ratio(4.0, 2.0), 2.0);\n}\n";
     let cand_test = "#[test]\nfn ratio_is_a_number() {\n    let _r = fixture::ratio(0.0, 0.0);\n    assert_eq!(fixture::ratio(4.0, 2.0), 2.0);\n}\n";
@@ -654,14 +675,23 @@ fn removed_nan_self_check_is_a_removed_assertion() {
 
 #[test]
 fn changed_test_helper_crate_makes_the_analysis_incomplete() {
-    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"testutil\"]\n\n[dev-dependencies]\ntestutil = { path = \"testutil\" }\n";
+    // Any spelling Cargo resolves to the helper (independent audit finding 2: `..` components).
+    for spelling in ["testutil", "testutil/../testutil", "./testutil/"] {
+        changed_test_helper_crate(spelling);
+    }
+}
+
+fn changed_test_helper_crate(spelling: &str) {
+    let manifest = format!(
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"testutil\"]\n\n[dev-dependencies]\ntestutil = {{ path = \"{spelling}\" }}\n"
+    );
     let checks =
         "pub fn check_double(f: fn(u32) -> u32) {\n    assert_eq!(f(3), 6, \"double(3)\");\n}\n";
     let gutted = "pub fn check_double(f: fn(u32) -> u32) {\n    let _ = f(3);\n}\n";
     let test = "#[test]\nfn doubles() {\n    testutil::check_double(fixture::double);\n    assert!(fixture::double(1) > 0);\n}\n";
     let repo = repo(
         &[
-            ("Cargo.toml", manifest),
+            ("Cargo.toml", &manifest),
             (
                 "testutil/Cargo.toml",
                 "[package]\nname = \"testutil\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -676,7 +706,7 @@ fn changed_test_helper_crate_makes_the_analysis_incomplete() {
         ],
     );
     let run = verify(&repo, &[]);
-    assert_eq!(run.code, 3, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 3, "{spelling}\n{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.json["verdict"], "inconclusive");
     assert_eq!(run.json["verification"]["integrity"], "incomplete");
     assert!(
@@ -715,4 +745,110 @@ fn terminal_control_characters_are_escaped() {
     assert!(run.stdout.contains(r"\u{1b}[2K"), "{}", run.stdout);
     // The JSON report keeps the exact text.
     assert!(run.json.to_string().contains(r"\u001b[2K"));
+}
+
+// ----- Regressions from the independent audit ------------------------------------------------------------------
+
+/// The arguments of [`verify_to`], for a process started by the test itself.
+fn verify_args<'a>(repo: &'a FixtureRepo, json: &'a str) -> Vec<&'a str> {
+    vec![
+        "verify",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--base",
+        "HEAD~1",
+        "--candidate",
+        "HEAD",
+        "--repeat",
+        "1",
+        "--json",
+        json,
+    ]
+}
+
+#[test]
+fn report_never_replaces_a_file_created_while_it_is_written() {
+    // Independent audit finding 3: a file that appears at the report path after the last check is kept.
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let mut raced = 0;
+    for trial in 0..6 {
+        let target = report_path(&repo, &format!("race-{trial}.json"));
+        let child = Command::new(env!("CARGO_BIN_EXE_provefix"))
+            .args(verify_args(&repo, target.to_str().unwrap()))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let name = target.file_name().unwrap().to_str().unwrap();
+        let temp = target.with_file_name(format!(".{name}.provefix-{}.tmp", child.id()));
+        // Create an unrelated file at the path as soon as the report's temporary file exists.
+        let mut created = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(600) {
+            if temp.exists() {
+                created = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, b"unrelated"))
+                    .is_ok();
+                break;
+            }
+            if target.exists() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let contents = std::fs::read_to_string(&target).unwrap();
+        if created {
+            raced += 1;
+            assert_eq!(contents, "unrelated", "the unrelated file was replaced");
+            assert_eq!(out.status.code(), Some(4), "{stderr}");
+            assert!(stderr.contains("it was kept"), "{stderr}");
+        } else {
+            assert!(contents.contains("\"schema\": \"provefix.report\""));
+            assert_eq!(out.status.code(), Some(0), "{stderr}");
+        }
+        // No temporary or set-aside file is left next to the report.
+        let siblings: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".provefix-"))
+            .collect();
+        assert!(siblings.is_empty(), "{siblings:?}");
+        if raced > 0 {
+            break;
+        }
+    }
+    assert!(raced > 0, "the write window was never hit in 6 trials");
+}
+
+#[test]
+fn undeliverable_json_on_standard_output_is_an_error() {
+    // Independent audit finding 5: the report is the requested output; losing it is not success.
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .args(verify_args(&repo, "-"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the reading end before anything is written.
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("cannot write the report to standard output"),
+        "{stderr}"
+    );
 }

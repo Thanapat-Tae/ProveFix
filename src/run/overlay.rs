@@ -242,13 +242,31 @@ pub(crate) fn verify(repo: &Path, worktree: &Path, inventory: &Inventory) -> Res
     let paths: Vec<&PathBuf> = files.values().collect();
     let hashes =
         hash_files(repo, &paths).map_err(|e| format!("cannot hash the test files: {e}"))?;
-    for ((rel, _), hash) in files.iter().zip(&hashes) {
+    for ((rel, path), hash) in files.iter().zip(&hashes) {
         if *hash != inventory[rel].object {
             return Err(format!(
                 "`{rel}` has content {hash}, expected {}",
                 inventory[rel].object
             ));
         }
+        // The executable bit, as git reads it (the owner's), where files have one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(path)
+                .map_err(|e| format!("cannot read {rel}: {e}"))?
+                .permissions()
+                .mode();
+            let executable = mode & 0o100 != 0;
+            if executable != (inventory[rel].mode == "100755") {
+                return Err(format!(
+                    "`{rel}` has file mode {mode:o}, expected git mode {}",
+                    inventory[rel].mode
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
     }
     Ok(())
 }
@@ -386,5 +404,50 @@ mod tests {
             inv.get_mut("tests/a.rs").unwrap().mode = mode.into();
             assert!(validate(&inv).unwrap_err().1.contains("mode"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_checks_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("provefix-overlay-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        let file = dir.join("tests").join("a.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let object = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["hash-object", "--no-filters"])
+                .arg(&file)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let with_mode = |mode: &str| {
+            let mut inv = inventory(&["tests/a.rs"]);
+            let entry = inv.get_mut("tests/a.rs").unwrap();
+            entry.mode = mode.into();
+            entry.object = object.clone();
+            inv
+        };
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(verify(&dir, &dir, &with_mode("100644")), Ok(()));
+        assert!(
+            verify(&dir, &dir, &with_mode("100755"))
+                .unwrap_err()
+                .contains("file mode")
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(verify(&dir, &dir, &with_mode("100755")), Ok(()));
+        assert!(
+            verify(&dir, &dir, &with_mode("100644"))
+                .unwrap_err()
+                .contains("file mode")
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

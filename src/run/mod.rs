@@ -361,7 +361,7 @@ fn run_stages(
     for (side, commit) in [(Side::Baseline, &base), (Side::Candidate, &candidate)] {
         let name = side_name(side);
         check_cancel(opts)?;
-        let path = workspace.add(name, commit)?;
+        let path = workspace.add(name, commit, opts.build_timeout, opts.cancel.as_deref())?;
         overlay::write(&path, &blobs, &tests).map_err(io_error(format!(
             "cannot write the tests into the {name} worktree"
         )))?;

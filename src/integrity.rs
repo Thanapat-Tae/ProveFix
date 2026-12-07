@@ -134,13 +134,26 @@ fn analyze(
     // analyzed: a change to them makes the analysis incomplete.
     let mut helper_dirs = BTreeSet::new();
     let mut code_dirs = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
     for commit in [&base, &cand] {
         if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
             && let Ok(table) = text.parse::<toml::Table>()
         {
-            helper_dirs.extend(path_dependencies(&table, "dev-dependencies"));
-            code_dirs.extend(path_dependencies(&table, "dependencies"));
+            let (dirs, bad) = path_dependencies(&table, "dev-dependencies");
+            helper_dirs.extend(dirs);
+            unresolved.extend(bad);
+            code_dirs.extend(path_dependencies(&table, "dependencies").0);
         }
+    }
+    for name in &unresolved {
+        out.unchecked(
+            "dev_dependency_unresolved",
+            Some("Cargo.toml"),
+            format!(
+                "The path of dev-dependency `{name}` could not be resolved, so changes to it cannot be detected; \
+                 review it by hand."
+            ),
+        );
     }
     let helper_dirs: Vec<&String> = helper_dirs.difference(&code_dirs).collect();
     for change in changes.iter().filter(|c| c.kind != PathKind::Test) {
@@ -233,9 +246,11 @@ fn analyze(
 }
 
 /// Repository-relative directories of the path dependencies in a manifest's `kind` tables (top level and
-/// `[target.*]`), following `workspace = true` to `[workspace.dependencies]`. Paths leaving the repository
-/// are skipped: the commits cannot change them.
-fn path_dependencies(manifest: &toml::Table, kind: &str) -> BTreeSet<String> {
+/// `[target.*]`), following `workspace = true` to `[workspace.dependencies]`, and the names of those whose
+/// `path` is not a string. Paths are normalized lexically (`.` and `..`, as Cargo joins them). Paths that
+/// leave the repository, or are absolute, are skipped: each commit is checked out in a temporary directory,
+/// and the commits cannot change what is outside it.
+fn path_dependencies(manifest: &toml::Table, kind: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut tables: Vec<&toml::Table> = manifest
         .get(kind)
         .and_then(toml::Value::as_table)
@@ -253,26 +268,38 @@ fn path_dependencies(manifest: &toml::Table, kind: &str) -> BTreeSet<String> {
         .get("workspace")
         .and_then(|w| w.get("dependencies"));
     let mut dirs = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
     for (name, dep) in tables.iter().flat_map(|t| t.iter()) {
         let dep = if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
             workspace.and_then(|w| w.get(name)).unwrap_or(dep)
         } else {
             dep
         };
-        let Some(path) = dep.get("path").and_then(toml::Value::as_str) else {
-            continue;
+        let path = match dep.get("path") {
+            None => continue,
+            Some(toml::Value::String(path)) => path.replace('\\', "/"),
+            Some(_) => {
+                unresolved.insert(name.clone());
+                continue;
+            }
         };
-        let path = path.replace('\\', "/");
-        let path = path.trim_start_matches("./").trim_end_matches('/');
-        let outside = path.is_empty()
-            || path.starts_with('/')
-            || path.contains(':')
-            || path.split('/').any(|p| p == ".." || p == ".");
-        if !outside {
-            dirs.insert(path.to_owned());
+        if path.starts_with('/') || path.contains(':') {
+            continue;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        let mut outside = false;
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => outside |= parts.pop().is_none(),
+                _ => parts.push(part),
+            }
+        }
+        if !outside && !parts.is_empty() {
+            dirs.insert(parts.join("/"));
         }
     }
-    dirs
+    (dirs, unresolved)
 }
 
 fn is_rust(path: &str) -> bool {
@@ -1047,7 +1074,19 @@ fn expr_attrs(e: &Expr) -> &[Attribute] {
         Expr::Assign(x) => &x.attrs,
         Expr::Unsafe(x) => &x.attrs,
         Expr::Try(x) => &x.attrs,
+        Expr::Return(x) => &x.attrs,
+        Expr::Break(x) => &x.attrs,
+        Expr::Continue(x) => &x.attrs,
         _ => &[],
+    }
+}
+
+fn stmt_attrs(stmt: &syn::Stmt) -> &[Attribute] {
+    match stmt {
+        syn::Stmt::Local(l) => &l.attrs,
+        syn::Stmt::Macro(m) => &m.attrs,
+        syn::Stmt::Expr(e, _) => expr_attrs(e),
+        syn::Stmt::Item(_) => &[],
     }
 }
 
@@ -1135,25 +1174,29 @@ impl BodyScan {
 
 impl<'ast> Visit<'ast> for BodyScan {
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let mut after_divergence = false;
+        // What the statements after a divergence are: a `return` that is always compiled makes them dead, one
+        // under an undecided `cfg` makes them maybe-run, and one that is compiled out changes nothing.
+        let (mut dead, mut maybe) = (false, false);
         for stmt in &block.stmts {
-            if after_divergence {
+            if dead {
                 self.dead(|s| s.visit_stmt(stmt));
+            } else if maybe {
+                self.maybe(|s| s.visit_stmt(stmt));
             } else {
                 self.visit_stmt(stmt);
             }
-            after_divergence |= diverges(stmt);
+            if diverges(stmt) {
+                match cfg_gate(stmt_attrs(stmt)) {
+                    None => dead = true,
+                    Some(false) => maybe = true,
+                    Some(true) => {}
+                }
+            }
         }
     }
 
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-        let attrs: &[Attribute] = match stmt {
-            syn::Stmt::Local(l) => &l.attrs,
-            syn::Stmt::Macro(m) => &m.attrs,
-            syn::Stmt::Expr(e, _) => expr_attrs(e),
-            syn::Stmt::Item(_) => &[],
-        };
-        self.gated(attrs, |s| visit::visit_stmt(s, stmt));
+        self.gated(stmt_attrs(stmt), |s| visit::visit_stmt(s, stmt));
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {

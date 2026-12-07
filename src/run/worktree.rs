@@ -11,7 +11,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::Error;
+use super::process::{self, Cancel, Exit};
 use crate::diff::{self, CommitId};
+
+/// The most output kept from `git worktree add`, for error messages.
+const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Pauses between removal attempts. On Windows a process that was just killed can keep files locked briefly.
 const RETRY_PAUSES: [Duration; 4] = [
@@ -92,8 +97,16 @@ impl Workspace {
         &self.root
     }
 
-    /// Check out `commit` as a detached, locked worktree at `<root>/<name>`, without running hooks.
-    pub(crate) fn add(&mut self, name: &str, commit: &CommitId) -> Result<PathBuf, diff::Error> {
+    /// Check out `commit` as a detached, locked worktree at `<root>/<name>`, without running hooks. Checkout
+    /// can run repository-configured programs (filters), so git runs as a process tree that `timeout` and
+    /// `cancel` end.
+    pub(crate) fn add(
+        &mut self,
+        name: &str,
+        commit: &CommitId,
+        timeout: Duration,
+        cancel: Cancel,
+    ) -> Result<PathBuf, Error> {
         let path = self.root.join(name);
         let reason = format!(
             "provefix run {}",
@@ -113,18 +126,43 @@ impl Workspace {
             "submodule.recurse=false",
         ];
         let args = ["worktree", "add", "--detach", "--lock", "--reason", &reason];
-        let out = diff::git_command(&self.repo)
-            .args(config)
-            .args(args)
-            .arg(&path)
-            .arg(commit.as_str())
-            .output()
-            .map_err(diff::Error::Spawn)?;
-        if !out.status.success() {
-            return Err(diff::git_failure(&args, &out));
-        }
+        let mut cmd = diff::git_command(&self.repo);
+        cmd.args(config).args(args).arg(&path).arg(commit.as_str());
+        // Recorded first: a checkout that is killed leaves a registered, partial worktree for cleanup.
         self.worktrees.push(path.clone());
-        Ok(path)
+        let context = || format!("cannot check out the {name} worktree");
+        let out = process::run(&mut cmd, timeout, GIT_OUTPUT_LIMIT, cancel).map_err(|source| {
+            if process::is_cancelled(&source) {
+                Error::Interrupted
+            } else {
+                Error::Io {
+                    context: context(),
+                    source,
+                }
+            }
+        })?;
+        match out.exit {
+            Exit::Code(0) => Ok(path),
+            Exit::TimedOut => Err(Error::Io {
+                context: context(),
+                source: io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("`git worktree add` did not finish within {timeout:?}"),
+                ),
+            }),
+            exit => {
+                // git removed what it created when it failed on its own.
+                self.worktrees.pop();
+                Err(Error::Diff(diff::Error::Git {
+                    command: format!("git {}", args.join(" ")),
+                    code: match exit {
+                        Exit::Code(code) => Some(code),
+                        _ => None,
+                    },
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                }))
+            }
+        }
     }
 
     /// Remove this run's worktrees, then the run root. The root is kept if a worktree could not be removed,

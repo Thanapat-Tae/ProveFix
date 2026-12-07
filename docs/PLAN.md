@@ -75,7 +75,9 @@ in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` 
    - Short git commands use `Command::output()`, which drains both pipes concurrently.
 5. **Cleanup is limited to what ProveFix created.**
    - Worktrees are created with `git worktree add --detach --lock --reason provefix-<run-id>`, under a run-unique
-     temporary root.
+     temporary root. Checkout can run repository-configured programs (smudge filters), so `git worktree add`
+     runs as a process tree like the builds: the build timeout and interruption kill it, and a killed checkout
+     is removed with the other worktrees.
    - Cleanup removes only those recorded paths, with `git worktree remove --force --force <path>`, and then deletes
      the run root.
    - **No global `git worktree prune`.**
@@ -111,7 +113,8 @@ Each step ends with formatting, Clippy and tests, and is reviewed before the nex
   created with `--detach --lock`, with an empty hooks directory (no `post-checkout`), `core.autocrlf=false`,
   `core.fsmonitor=false` and `submodule.recurse=false`.
 - **Overlay.** Every root entry named `tests` in any letter case is deleted, and the candidate's blobs are
-  written byte for byte, without checkout filters or line-ending conversion. The overlay is verified:
+  written byte for byte, without checkout filters or line-ending conversion. The overlay is verified (the
+  set of files and their blob ids; on Unix also the owner's executable bit against the git mode):
   - before building: a mismatch is an `Error`;
   - after the builds and after the test runs, on both worktrees: a mismatch is recorded in
     `Execution::tamper`, which the report step must turn into an `Error` verdict.
@@ -266,7 +269,9 @@ reuses a target directory (there is no shared build cache, by design).
     boolean literals with different values. Reflexive comparisons (`x == x`, `assert_eq!(x, x)`) and numeric
     literals (`16` and `0x10` are equal) are real checks; see the audit note below;
   - **reachability.** Checks (assertions, implicit checks, calls) that provably never run are not counted:
-    statements after `return`, `break` or `continue` in the same block, the body of `if false`/`while false`
+    statements after `return`, `break` or `continue` in the same block (unless the `return` itself is under a
+    `cfg`: compiled out, it ends nothing; under an undecided `cfg`, what follows may not run), the body of
+    `if false`/`while false`
     (and the `else` of `if true`, for any always-true or always-false condition above), and statements or
     match arms under a `cfg` that is never true (`cfg(any())`, `cfg(not(all()))`). Checks that may not run are
     counted toward an upper bound only, never as certain: closures, async blocks, nested functions and impls,
@@ -307,8 +312,11 @@ reuses a target directory (there is no shared build cache, by design).
   may not run. Uncertainty therefore never raises confidence silently; it costs an `inconclusive` instead.
   Outside `tests/` (only `tests/` is overlaid, so everything else may differ between the two runs):
   `test_helper_changed`, a file changed under a path dev-dependency of the root package that is not also a
-  normal dependency (a test-utility crate; `workspace = true` is followed), and `dev_dependencies_changed`, a
-  change to the root manifest's `[dev-dependencies]` (also per target). Gaps in a target are reported only when the
+  normal dependency (a test-utility crate; `workspace = true` is followed; paths are normalized lexically, so
+  `helper/../helper` is `helper`), `dev_dependency_unresolved`, a path dev-dependency whose `path` is not a
+  string, and `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` (also per
+  target). Paths that leave the repository or are absolute are skipped: each commit is checked out in a
+  temporary directory, so the commits cannot change what such a path names. Gaps in a target are reported only when the
   target changed or is selected: an untouched target cannot hide a change. Informational gaps: a source file
   that does not parse (`source_not_analyzed`), a Rust file under `tests/` that no target reaches
   (`unreached_test_file_changed`), an added test data file (`test_data_added`).
@@ -425,9 +433,14 @@ by `removed_nan_self_check_is_a_removed_assertion` (CLI) and unit tests.
   `git worktree list`. A link or special file at the path is refused rather than followed. An existing file is
   replaced only if it is an earlier ProveFix report (JSON with `"schema": "provefix.report"`); anything else is
   kept and the run does not start (exit 4). The report is written to a new file next to the path
-  (`create_new`, so no existing file or link is opened), synced, then renamed over the path: a link placed
-  there in the meantime is replaced, not followed, and a failed write leaves an earlier report intact. The
-  summary names the report only after it was written.
+  (`create_new`, so no existing file or link is opened) and synced. It is then published without replacing
+  anything: a hard link to the path, which fails if anything is there (where hard links are unsupported, a
+  `create_new` copy). An earlier report is first renamed to a name only this process uses and checked again
+  there; if it is no longer a report, it is put back. A file or link that appears at the path while the report
+  is written is therefore kept, and the run exits 4 (tested end to end: a second process creates a file at the
+  path as soon as the temporary file exists). A failed write leaves an earlier report in place. The summary
+  names the report only after it was written. With `--json -`, a report that cannot be written to standard
+  output (a closed pipe) is an error: exit 4.
 - **Interruption.** The CLI installs `run::install_interrupt_handler` and passes the flag to `run`. Ctrl-C or
   Ctrl-Break kills the running processes, removes the worktrees (even with `--keep-worktrees`), writes the
   report and exits 4. Tested end to end on Windows by sending Ctrl-Break to the real binary.
@@ -446,13 +459,35 @@ The audit of `2da8b2d` found four defects; each reproduction is now a CLI regres
 | A NaN self-check `assert!(r == r)` was deleted | `evidence_backed` | `suspicious` (`assertions_reduced`) |
 | Raw control characters from test source reached the terminal | escape sequences executed | shown as `\u{1b}` |
 
+### Independent audit fixes
+
+The independent audit of `fb161f7` found five defects. Each reproduction is now a regression test that failed on
+`fb161f7` and passes after the fix.
+
+| Finding | Before | After | Test |
+|---|---|---|---|
+| A `return` under `#[cfg(any())]` made the assertions after it count as unreachable, so deleting one was not seen | `evidence_backed` | `suspicious` (`assertions_reduced`) | `assertion_after_a_compiled_out_return_is_counted`, `compiled_out_divergence_does_not_hide_assertions` |
+| A dev-dependency path `helper/../helper` was skipped, so a gutted helper was not seen | `evidence_backed` | `inconclusive` (`test_helper_changed`) | `changed_test_helper_crate_makes_the_analysis_incomplete`, `finds_path_dev_dependencies` |
+| A file created at the report path while the report was written was replaced | file replaced, exit 0 | file kept, exit 4 | `report_never_replaces_a_file_created_while_it_is_written` |
+| Interruption waited for `git worktree add` (and its smudge filter) to finish | interrupted after 30 s | interrupted at once, worktrees removed | `interruption_stops_a_checkout_in_progress` |
+| `--json -` to a closed standard output exited 0 | exit 0, no report | exit 4 | `undeliverable_json_on_standard_output_is_an_error` |
+
+The process-tree tests were strengthened: each run records its test's and grandchild's process ids once both
+run (the heartbeat file was shared by both runs, so either could satisfy the check, and a grandchild that had not
+yet beaten failed it), every recorded process must end within 10 s, and the interruption watcher gives up after
+300 s. The timeout test's limit is 10 s (was 5 s) so both processes start on a loaded machine. Overlay
+verification checks the executable bit on Unix; that check and its unit test are not compiled in this Windows
+environment.
+
 ### Known limitations after Step 5
 
 - Automatic selection only finds tests whose own code changed. A test whose helper changed, an existing test
   that already covers the bug, or `rstest`/`test_case` cases (libtest names them differently) must be named
   with `--test`.
-- Report-path races are narrowed, not closed: if a directory on the path is replaced by a link or junction
-  between the final check and the rename, the report can land where that link points. Worktrees created after
+- Report-path races are narrowed, not closed: a file at the path is never replaced, but if a directory on the
+  path is replaced by a link or junction between the final check and the write, the report can land where that
+  link points. Replacing an earlier report moves it aside and back; a process that removes or renames files in
+  the report directory at that moment can leave it under its set-aside name (the error names it). Worktrees created after
   the final check, and repositories other than the one verified, are not protected. Refusing a link at the
   path is not tested end to end (creating links on Windows needs extra privileges).
 - Interruption on Unix is implemented (Step 2) but not compiled or tested here; on Windows a process started

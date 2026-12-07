@@ -804,6 +804,24 @@ fn unreachable_assertions_do_not_count() {
 }
 
 #[test]
+fn compiled_out_divergence_does_not_hide_assertions() {
+    // Independent audit finding 1: a `return` that is compiled out does not end the block, so the assertions
+    // after it are live, and deleting one is a removed check.
+    let before = "assert!(x > 0, \"positive\");";
+    for gate in ["#[cfg(any())]", "#[cfg(not(all()))]"] {
+        let base = BASE.replace(before, &format!("{gate}\n    return;\n    {before}"));
+        let cand = base.replace(&format!("\n    {before}"), "");
+        let f = compare(&[(T, &base)], &[(T, &cand)], &[(T, "doubles")]);
+        assert_eq!(suspicious(&f), ["assertions_reduced"], "{gate}");
+    }
+    // A `return` under an undecided `cfg` may end the block: what follows is not certain.
+    let base = BASE.replace(before, &format!("#[cfg(unix)]\n    return;\n    {before}"));
+    let f = compare(&[(T, BASE)], &[(T, &base)], &[(T, "doubles")]);
+    assert_eq!(suspicious(&f), Vec::<&str>::new(), "{f:?}");
+    assert_eq!(of(&f, Severity::Unchecked), ["checks_may_not_run"], "{f:?}");
+}
+
+#[test]
 fn assertions_that_may_not_run_are_never_certain() {
     // Closures, async blocks, nested functions and configuration-dependent statements may never run: the
     // test is not called weakened, but the analysis is incomplete rather than clean.
@@ -879,7 +897,11 @@ core = { path = "crates/core" }
 testutil = { path = "./testutil/" }
 shared = { workspace = true }
 outside = { path = "../elsewhere" }
+escapes = { path = "helper/../../elsewhere" }
+absolute = { path = "C:/elsewhere" }
 registry = "1"
+dotted = { path = "helper/../helper2/./" }
+odd = { path = 3 }
 [target.'cfg(windows)'.dev-dependencies]
 winhelp = { path = 'win\help' }
 [workspace.dependencies]
@@ -889,14 +911,18 @@ shared = { path = "crates/shared" }
     .unwrap();
     assert_eq!(
         path_dependencies(&manifest, "dev-dependencies"),
-        BTreeSet::from([
-            "crates/shared".to_owned(),
-            "testutil".to_owned(),
-            "win/help".to_owned()
-        ])
+        (
+            BTreeSet::from([
+                "crates/shared".to_owned(),
+                "helper2".to_owned(),
+                "testutil".to_owned(),
+                "win/help".to_owned()
+            ]),
+            BTreeSet::from(["odd".to_owned()])
+        )
     );
     assert_eq!(
-        path_dependencies(&manifest, "dependencies"),
+        path_dependencies(&manifest, "dependencies").0,
         BTreeSet::from(["crates/core".to_owned()])
     );
 }

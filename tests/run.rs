@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::FixtureRepo;
 use provefix::run::{
@@ -225,30 +225,40 @@ fn zero_executed_tests_are_not_run() {
 }
 
 /// A candidate whose test starts a copy of itself as a grandchild that writes a heartbeat file, then both
-/// loop forever. Returns the case and the heartbeat path.
+/// loop forever. Returns the case and the directory where each run records its process ids.
 fn hanging_case() -> (Case, std::path::PathBuf) {
     let mut repo = FixtureRepo::with_crate();
-    let heartbeat = repo.path().parent().unwrap().join("heartbeat");
+    let records = repo.path().parent().unwrap().join("processes");
+    fs::create_dir(&records).unwrap();
     let base = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    // The test starts a copy of itself as a grandchild that writes a heartbeat, then both loop forever.
-    // The grandchild inherits the output pipes, so a survivor would also hold them open.
+    // The grandchild records `child-<pid>` and then beats in `beat-<pid>`. The test records
+    // `parent-<pid>` holding the grandchild's id once the grandchild runs: each run is then ready, with
+    // both ids known. The grandchild inherits the output pipes, so a survivor would also hold them open.
     let test = format!(
         r#"use std::time::Duration;
 
 #[test]
 fn hangs() {{
-    let grandchild = std::env::var_os("PF_GRANDCHILD").is_some();
-    if !grandchild {{
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["hangs", "--exact"])
-            .env("PF_GRANDCHILD", "1")
-            .spawn()
-            .unwrap();
-    }}
-    for beat in 0u64.. {{
-        if grandchild {{
-            let _ = std::fs::write({heartbeat:?}, beat.to_string());
+    let dir = std::path::Path::new({records:?});
+    let pid = std::process::id();
+    if std::env::var_os("PF_GRANDCHILD").is_some() {{
+        std::fs::write(dir.join(format!("child-{{pid}}")), "").unwrap();
+        for beat in 0u64.. {{
+            let _ = std::fs::write(dir.join(format!("beat-{{pid}}")), beat.to_string());
+            std::thread::sleep(Duration::from_millis(20));
         }}
+    }}
+    let grandchild = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["hangs", "--exact"])
+        .env("PF_GRANDCHILD", "1")
+        .spawn()
+        .unwrap()
+        .id();
+    while !dir.join(format!("child-{{grandchild}}")).exists() {{
+        std::thread::sleep(Duration::from_millis(10));
+    }}
+    std::fs::write(dir.join(format!("parent-{{pid}}")), grandchild.to_string()).unwrap();
+    loop {{
         std::thread::sleep(Duration::from_millis(20));
     }}
 }}
@@ -261,56 +271,177 @@ fn hangs() {{
         base,
         candidate,
     };
-    (case, heartbeat)
+    (case, records)
 }
 
-fn assert_stopped(heartbeat: &std::path::Path) {
-    let before = fs::read_to_string(heartbeat).expect("the grandchild wrote a heartbeat");
+/// The (test, grandchild) process ids of each run that got as far as starting its grandchild.
+fn ready_runs(records: &std::path::Path) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(records).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if let Some(parent) = name.strip_prefix("parent-") {
+            let child = fs::read_to_string(entry.path()).unwrap();
+            runs.push((parent.parse().unwrap(), child.trim().parse().unwrap()));
+        }
+    }
+    runs
+}
+
+fn is_running(pid: u32) -> bool {
+    if cfg!(windows) {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .expect("run tasklist");
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    } else {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run kill")
+            .success()
+    }
+}
+
+/// Exactly `runs` runs started their test and grandchild, every one of those processes ends within a bound,
+/// and no heartbeat moves afterwards.
+fn assert_stopped(records: &std::path::Path, runs: usize) {
+    let ready = ready_runs(records);
+    assert_eq!(
+        ready.len(),
+        runs,
+        "runs whose test and grandchild both started: {ready:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for pid in ready.iter().flat_map(|&(parent, child)| [parent, child]) {
+        while is_running(pid) {
+            assert!(Instant::now() < deadline, "process {pid} is still running");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let beats = || -> Vec<Option<String>> {
+        ready
+            .iter()
+            .map(|(_, child)| fs::read_to_string(records.join(format!("beat-{child}"))).ok())
+            .collect()
+    };
+    let before = beats();
     thread::sleep(Duration::from_millis(500));
-    let after = fs::read_to_string(heartbeat).unwrap();
-    assert_eq!(before, after, "the grandchild is still running");
+    assert_eq!(before, beats(), "a grandchild is still running");
 }
 
 #[test]
 fn timeout_kills_the_whole_process_tree() {
-    let (case, heartbeat) = hanging_case();
+    let (case, records) = hanging_case();
     let mut opts = case.options(&[("tests/hang.rs", "hangs")]);
-    opts.test_timeout = Duration::from_secs(5);
+    // Long enough for both processes of a run to start on a loaded machine; `assert_stopped` checks they did.
+    opts.test_timeout = Duration::from_secs(10);
     let exec = case.execute_with(&opts);
 
     for side in [&exec.baseline, &exec.candidate] {
         let attempt = &side.tests[0].attempts[0];
         assert_eq!(attempt.outcome, TestOutcome::TimedOut);
         assert!(
-            attempt.elapsed < Duration::from_secs(15),
+            attempt.elapsed < Duration::from_secs(20),
             "{:?}",
             attempt.elapsed
         );
         // The readers reached end of file, so no process kept the pipes open.
         assert!(!attempt.output_truncated);
     }
-    assert_stopped(&heartbeat);
+    assert_stopped(&records, 2);
+}
+
+#[test]
+fn interruption_stops_a_checkout_in_progress() {
+    // Independent audit finding 4: a repository-configured smudge filter runs during checkout. The run must
+    // stop when interrupted, not when the filter finishes.
+    let mut repo = FixtureRepo::with_crate();
+    let dir = repo.path().parent().unwrap().to_owned();
+    let started = dir.join("smudge-started");
+    let finished = dir.join("smudge-finished");
+    let slash = |p: &std::path::Path| p.to_str().unwrap().replace('\\', "/");
+    repo.write("tests/regression.rs", REGRESSION)
+        .write("src/lib.rs", FIXED)
+        .write(".gitattributes", "slow.txt filter=slow\n")
+        .write("slow.txt", "slow\n");
+    let commit = repo.commit("filtered file");
+    repo.git(&[
+        "config",
+        "filter.slow.smudge",
+        &format!(
+            ": > '{}'; sleep 30; : > '{}'; cat",
+            slash(&started),
+            slash(&finished)
+        ),
+    ]);
+    let mut opts = Options::new(
+        repo.path(),
+        &commit,
+        &commit,
+        vec![TestSelector::new("tests/regression.rs", "doubles")],
+    );
+    let flag = Arc::new(AtomicBool::new(false));
+    opts.cancel = Some(Arc::clone(&flag));
+    let watcher = {
+        let started = started.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !started.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(true, Ordering::SeqCst);
+            Instant::now()
+        })
+    };
+    let result = run::execute(&opts);
+    let interrupted_at = watcher.join().unwrap();
+    assert!(started.exists(), "the smudge filter never started");
+    let failure = result.expect_err("the run was interrupted");
+    assert!(matches!(failure.error, Error::Interrupted), "{failure}");
+    // Far below the filter's 30 seconds, cleanup included.
+    assert!(
+        interrupted_at.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        interrupted_at.elapsed()
+    );
+    let cleanup = failure.partial.cleanup.as_ref().unwrap();
+    assert!(cleanup.leftovers.is_empty(), "{cleanup:?}");
+    assert!(!cleanup.run_root.exists());
+    assert_only_main_worktree(&repo);
+    thread::sleep(Duration::from_secs(1));
+    assert!(!finished.exists(), "the smudge filter kept running");
 }
 
 #[test]
 fn interruption_kills_the_tree_and_removes_the_worktrees() {
-    let (case, heartbeat) = hanging_case();
+    let (case, records) = hanging_case();
     let mut opts = case.options(&[("tests/hang.rs", "hangs")]);
     let flag = Arc::new(AtomicBool::new(false));
     opts.cancel = Some(Arc::clone(&flag));
     let watcher = {
-        let heartbeat = heartbeat.clone();
+        let records = records.clone();
         thread::spawn(move || {
-            // Interrupt once the hanging test and its grandchild are running.
-            while !heartbeat.exists() {
+            // Interrupt once the hanging test and its grandchild are running; give up (and interrupt anyway,
+            // so the run ends) if that never happens.
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut ready = false;
+            while !ready && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
+                ready = !ready_runs(&records).is_empty();
             }
             flag.store(true, Ordering::SeqCst);
+            ready
         })
     };
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let result = run::execute(&opts);
-    watcher.join().unwrap();
+    assert!(
+        watcher.join().unwrap(),
+        "the hanging test never started its grandchild"
+    );
     let failure = result.expect_err("the run was interrupted");
     assert!(matches!(failure.error, Error::Interrupted), "{failure}");
     // Far below the two-minute test timeout.
@@ -320,7 +451,7 @@ fn interruption_kills_the_tree_and_removes_the_worktrees() {
         start.elapsed()
     );
     assert_only_main_worktree(&case.repo);
-    assert_stopped(&heartbeat);
+    assert_stopped(&records, 1);
     // What was established before the interruption is kept: commits, inventory and both builds. The
     // interrupted test run itself is not recorded.
     let partial = &failure.partial;
