@@ -1,0 +1,48 @@
+name: Dependency audit
+
+# Checks the committed Cargo.lock against the RustSec advisory database. The weekly run reports advisories
+# published after the last change. No advisory is ignored: an exception must be added to the command below
+# (`--ignore <id>`) in a reviewed change that says why.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  AUDIT_RUST: '1.100.1'
+  CARGO_AUDIT_VERSION: '0.23.0'
+
+jobs:
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install "$AUDIT_RUST" --profile minimal
+          rustup override set "$AUDIT_RUST"
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version "$CARGO_AUDIT_VERSION"
+
+      # Reads the lockfile as committed; nothing is resolved or updated. Warnings (unmaintained, unsound or
+      # yanked crates) fail the job too.
+      - name: Audit Cargo.lock
+        run: cargo audit --file Cargo.lock --deny warnings

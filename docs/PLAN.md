@@ -115,9 +115,30 @@ Each step ends with formatting, Clippy and tests, and is reviewed before the nex
 
   Test selectors must name a file in that inventory of the form `tests/<target>.rs` or
   `tests/<target>/main.rs`.
-- **Worktrees.** One run-unique directory under `%TEMP%\provefix` (or `$TMPDIR/provefix`). Worktrees are
-  created with `--detach --lock`, with an empty hooks directory (no `post-checkout`), `core.autocrlf=false`,
-  `core.fsmonitor=false` and `submodule.recurse=false`.
+- **Worktrees.** One run-unique directory, created exclusively, inside a base directory named `provefix-runs`.
+  Worktrees are created with `--detach --lock`, with an empty hooks directory (no `post-checkout`),
+  `core.autocrlf=false`, `core.fsmonitor=false` and `submodule.recurse=false`.
+- **Private run directories.** The run root is the working directory of `cargo`, `rustc` and `rustup`, which read
+  configuration (`.cargo/config.toml`, `rust-toolchain.toml`) from their working directory and every directory
+  above it, so the base's location is part of the trust boundary (`run::worktree`).
+  - *Unix:* the base is `$TMPDIR/provefix-runs` if `TMPDIR` and every directory above it are owned by the user
+    or root and writable only by their owner; a sticky world-writable directory such as `/tmp` fails. Otherwise
+    it is in the user's cache directory (`$XDG_CACHE_HOME` or `~/.cache`; `~/Library/Caches` on macOS), checked
+    the same way and created with mode 0700 if missing. The base and every run root are created with mode 0700
+    and must be directories (not links) owned by the user with no group or other access. An unsafe directory is
+    refused with an error and never repaired; with no trusted location the run stops (`set TMPDIR to a directory
+    that only you can write to`). Only the owner and permission bits are checked. POSIX access control lists on
+    Linux show up in the group bits and are refused with them, but extended access control lists (macOS, NFSv4)
+    that grant others write access are not detected.
+  - *Windows:* the base is `%TEMP%\provefix-runs`. `%TEMP%`, every directory above it, the base and each run
+    root must be plain directories: a symbolic link or junction is refused. Access control lists are neither
+    checked nor set; the directories inherit `%TEMP%`'s, which is private to the user by default. If `%TEMP%` is
+    shared or grants other accounts access, they can read or change the run directory, and a `.cargo` or
+    `rust-toolchain.toml` that another account can create above it (for example at the drive root, where any
+    signed-in user can create a directory) applies to the run as it does to any Cargo command there.
+  - Cleanup is unchanged: it removes only this run's root and the git records carrying this run's lock reason,
+    through the stored path, and `remove_dir_all` does not follow links. The 0.1.0 directory
+    (`<temp>/provefix`) is never used or removed.
 - **Overlay.** Every root entry named `tests` in any letter case is deleted, and the candidate's blobs are
   written byte for byte, without checkout filters or line-ending conversion. The overlay is verified (the
   set of files and their blob ids; on Unix also the owner's executable bit against the git mode):

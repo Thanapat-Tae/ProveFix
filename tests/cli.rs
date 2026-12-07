@@ -526,6 +526,112 @@ fn kept_worktrees_are_reported_and_removable() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn kept_run_root_is_private() {
+    use std::os::unix::fs::MetadataExt;
+
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let run = verify(&repo, &["--keep-worktrees"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    let root = PathBuf::from(run.json["cleanup"]["run_root"].as_str().unwrap());
+    let me = std::fs::metadata(repo.path()).unwrap().uid();
+    for dir in [root.as_path(), root.parent().unwrap()] {
+        let meta = std::fs::symlink_metadata(dir).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{dir:?}");
+        assert_eq!(meta.uid(), me, "{dir:?}");
+        assert_eq!(meta.mode() & 0o7777, 0o700, "{dir:?}");
+    }
+    let leftovers = run.json["cleanup"]["leftovers"].as_array().unwrap();
+    for leftover in &leftovers[..2] {
+        repo.git(&[
+            "worktree",
+            "remove",
+            "--force",
+            "--force",
+            leftover["path"].as_str().unwrap(),
+        ]);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Cargo and rustup read configuration from their working directory and every directory above it. A run must not
+/// pick up configuration from a directory that others can write to: with `TMPDIR` under a world-writable
+/// directory holding a `.cargo/config.toml`, ProveFix uses its private cache directory instead. The wrapper the
+/// configuration names does not exist, so it would fail the build if it were used.
+#[cfg(unix)]
+#[test]
+fn configuration_above_an_untrusted_temporary_directory_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const WRAPPER: &str = "provefix-test-nonexistent-wrapper";
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let shared = repo.path().parent().unwrap().join("shared");
+    std::fs::create_dir_all(shared.join(".cargo")).unwrap();
+    std::fs::write(
+        shared.join(".cargo").join("config.toml"),
+        format!("[build]\nrustc-wrapper = \"{WRAPPER}\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let tmpdir = shared.join("tmp");
+    std::fs::create_dir(&tmpdir).unwrap();
+
+    // The configuration is in effect for Cargo run from below `shared`.
+    let probe = Command::new("cargo")
+        .current_dir(&tmpdir)
+        .args(["build", "--offline", "--manifest-path"])
+        .arg(repo.path().join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(shared.join("probe-target"))
+        .output()
+        .expect("run cargo");
+    assert!(!probe.status.success());
+    assert!(String::from_utf8_lossy(&probe.stderr).contains(WRAPPER));
+
+    let json_path = report_path(&repo, "untrusted-tmpdir.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .env("TMPDIR", &tmpdir)
+        .arg("verify")
+        .arg("--repo")
+        .arg(repo.path())
+        .args([
+            "--base",
+            "HEAD~1",
+            "--candidate",
+            "HEAD",
+            "--repeat",
+            "1",
+            "--json",
+        ])
+        .arg(&json_path)
+        .output()
+        .expect("run provefix");
+    let json: Value = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(json["verdict"], "evidence_backed");
+    let root = Path::new(json["cleanup"]["run_root"].as_str().unwrap());
+    // The run root is canonical (on macOS `/var` is a link to `/private/var`).
+    assert!(
+        !root.starts_with(std::fs::canonicalize(&shared).unwrap()),
+        "{root:?}"
+    );
+    assert!(!root.exists());
+    assert!(!tmpdir.join("provefix-runs").exists());
+}
+
 /// Interrupt `provefix verify` in the middle of a test run. `prepare` adjusts the command; `send` delivers the
 /// interrupt and returns false if it cannot be delivered here (the test is then skipped).
 #[cfg(any(windows, unix))]
