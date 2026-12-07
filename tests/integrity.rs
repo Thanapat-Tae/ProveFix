@@ -482,3 +482,267 @@ fn switching_an_inherited_test_helper_makes_the_analysis_incomplete() {
         "{findings:?}"
     );
 }
+
+const UNCERTAIN: &str = r#"
+#[test]
+fn branchy() {
+    assert!(fixture::double(1) > 0);
+    let check = || assert_eq!(fixture::double(0), 0);
+    check();
+}
+
+struct Checker;
+impl Checker {
+    fn verify(&self) {
+        assert_eq!(fixture::double(0), 0);
+    }
+}
+
+#[test]
+fn with_helper() {
+    assert!(fixture::double(1) > 0);
+    Checker.verify();
+}
+"#;
+
+fn fallback_severity(findings: &[Finding], code: &str, test: &str) -> Severity {
+    findings
+        .iter()
+        .find(|f| {
+            f.code == code
+                && f.message.starts_with(&format!("Test `{test}` "))
+                && f.message.contains(" keeps its ")
+        })
+        .unwrap_or_else(|| panic!("missing {code} for {test}: {findings:?}"))
+        .severity
+}
+
+fn assert_fallback_severity(findings: &[Finding], severity: Severity) {
+    for (code, test) in [
+        ("checks_may_not_run", "branchy"),
+        ("helper_resolution_ambiguous", "with_helper"),
+    ] {
+        assert_eq!(
+            fallback_severity(findings, code, test),
+            severity,
+            "{findings:?}"
+        );
+    }
+}
+
+#[test]
+fn ir3_unchanged_unselected_uncertainty_is_informational() {
+    let repo = repo(
+        &[
+            ("src/lib.rs", BUGGY),
+            ("tests/regression.rs", ONE_CHECK),
+            ("tests/uncertain.rs", UNCERTAIN),
+        ],
+        &[("src/lib.rs", FIXED)],
+    );
+    assert_fallback_severity(&check(&repo), Severity::Info);
+    let report = full_report(&repo);
+    assert_eq!(report.verdict, Verdict::EvidenceBacked, "{report:?}");
+    assert_eq!(report.json()["verification"]["integrity_checked"], true);
+}
+
+#[test]
+fn ir3_selected_uncertainty_remains_unchecked() {
+    let repo = repo(
+        &[("tests/uncertain.rs", UNCERTAIN)],
+        &[("src/lib.rs", FIXED)],
+    );
+    let selected = [
+        TestSelector::new("tests/uncertain.rs", "branchy"),
+        TestSelector::new("tests/uncertain.rs", "with_helper"),
+    ];
+    let Integrity::Performed(findings) = integrity::check(repo.path(), "HEAD~1", "HEAD", &selected)
+    else {
+        panic!("integrity was not checked");
+    };
+    assert_fallback_severity(&findings, Severity::Unchecked);
+}
+
+#[test]
+fn ir3_automatically_selected_uncertainty_remains_unchecked() {
+    let changed = UNCERTAIN.replace("check();", "check();\n    let _ = 1;");
+    let repo = repo(
+        &[("tests/uncertain.rs", UNCERTAIN)],
+        &[("tests/uncertain.rs", &changed)],
+    );
+    let base = provefix::diff::resolve_commit(repo.path(), "HEAD~1").unwrap();
+    let candidate = provefix::diff::resolve_commit(repo.path(), "HEAD").unwrap();
+    let selected = integrity::changed_tests(repo.path(), &base, &candidate).unwrap();
+    assert_eq!(
+        selected,
+        [TestSelector::new("tests/uncertain.rs", "branchy")]
+    );
+    let Integrity::Performed(findings) =
+        integrity::check(repo.path(), base.as_str(), candidate.as_str(), &selected)
+    else {
+        panic!("integrity was not checked");
+    };
+    assert_eq!(
+        fallback_severity(&findings, "checks_may_not_run", "branchy"),
+        Severity::Unchecked
+    );
+}
+
+#[test]
+fn ir3_any_test_inventory_change_keeps_uncertainty_unchecked() {
+    for change in ["path", "blob", "mode"] {
+        let mut repo = FixtureRepo::with_crate();
+        repo.write("tests/regression.rs", ONE_CHECK)
+            .write("tests/uncertain.rs", UNCERTAIN)
+            .write("tests/data.txt", "original");
+        repo.commit("baseline");
+        match change {
+            "path" => {
+                repo.write("tests/other.txt", "new path");
+                repo.commit("added data");
+            }
+            "blob" => {
+                repo.write("tests/data.txt", "new contents");
+                repo.commit("changed data");
+            }
+            "mode" => {
+                let blob = repo.git(&["rev-parse", "HEAD:tests/data.txt"]);
+                repo.stage_entry("100755", blob.trim(), b"tests/data.txt");
+                repo.commit_index("changed mode");
+            }
+            _ => unreachable!(),
+        }
+        assert_fallback_severity(&check(&repo), Severity::Unchecked);
+    }
+}
+
+#[test]
+fn ir3_changed_verification_configuration_keeps_uncertainty_unchecked() {
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"configure.rs\"\n";
+    for (path, contents) in [
+        ("Cargo.toml", format!("{manifest}\n[dependencies]\n")),
+        ("Cargo.lock", "# lockfile change\n".to_owned()),
+        (".cargo/config.toml", "[build]\njobs = 1\n".to_owned()),
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"stable\"\n".to_owned(),
+        ),
+        ("build.rs", "fn main() {}\n".to_owned()),
+        (
+            "configure.rs",
+            "fn main() { println!(\"cargo:rerun-if-changed=src/lib.rs\"); }\n".to_owned(),
+        ),
+    ] {
+        let repo = repo(
+            &[
+                ("Cargo.toml", manifest),
+                ("configure.rs", "fn main() {}\n"),
+                ("tests/regression.rs", ONE_CHECK),
+                ("tests/uncertain.rs", UNCERTAIN),
+            ],
+            &[(path, &contents)],
+        );
+        assert_fallback_severity(&check(&repo), Severity::Unchecked);
+    }
+}
+
+#[test]
+fn ir3_unresolved_configuration_keeps_uncertainty_unchecked() {
+    for manifest in [
+        "[package\n",
+        "[package]\nname = \"fixture\"\n[project]\nname = \"fixture\"\n",
+        "[package]\nname = \"fixture\"\nedition.workspace = true\n",
+        "[package]\nname = \"fixture\"\n[dev-dependencies]\nhelper.workspace = true\n",
+    ] {
+        let repo = repo(
+            &[
+                ("Cargo.toml", manifest),
+                ("tests/regression.rs", ONE_CHECK),
+                ("tests/uncertain.rs", UNCERTAIN),
+            ],
+            &[("src/lib.rs", FIXED)],
+        );
+        assert_fallback_severity(&check(&repo), Severity::Unchecked);
+    }
+}
+
+#[test]
+fn ir3_changed_test_helper_keeps_uncertainty_unchecked() {
+    let repo = repo(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dev-dependencies]\nhelper = { path = \"helper\" }\n",
+            ),
+            ("helper/src/lib.rs", "pub fn verify() { assert_eq!(1, 2); }"),
+            ("tests/regression.rs", ONE_CHECK),
+            ("tests/uncertain.rs", UNCERTAIN),
+        ],
+        &[("helper/src/lib.rs", "pub fn verify() {}")],
+    );
+    let findings = check(&repo);
+    assert_fallback_severity(&findings, Severity::Unchecked);
+    assert!(codes(&findings, Severity::Unchecked).contains(&("analysis", "test_helper_changed")));
+}
+
+#[test]
+fn ir3_advisory_uncertainty_does_not_hide_runtime_tampering() {
+    let repo = repo(
+        &[
+            ("src/lib.rs", BUGGY),
+            ("tests/regression.rs", ONE_CHECK),
+            ("tests/uncertain.rs", UNCERTAIN),
+            (
+                "build.rs",
+                "fn main() { std::fs::write(\"tests/added.txt\", \"tampered\").unwrap(); }",
+            ),
+        ],
+        &[("src/lib.rs", FIXED)],
+    );
+    let report = full_report(&repo);
+    assert_eq!(report.verdict, Verdict::Error, "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|r| r.code == ReasonCode::TestsTampered)
+    );
+}
+
+#[test]
+fn ir3_does_not_demote_an_unselected_helper_assertion_removal() {
+    let weakened = UNCERTAIN.replace(
+        "fn verify(&self) {\n        assert_eq!(fixture::double(0), 0);\n    }",
+        "fn verify(&self) {}",
+    );
+    let repo = repo(
+        &[("tests/uncertain.rs", UNCERTAIN)],
+        &[("tests/uncertain.rs", &weakened)],
+    );
+    let findings = check(&repo);
+    assert!(findings.iter().any(|f| {
+        f.severity == Severity::Suspicious
+            && f.code == "assertions_reduced"
+            && f.message.contains("with_helper")
+    }));
+}
+
+#[test]
+fn ir3_does_not_weaken_selected_test_adequacy() {
+    let only_uncertain = UNCERTAIN.replace("    assert!(fixture::double(1) > 0);\n", "");
+    let repo = repo(
+        &[("tests/regression.rs", &only_uncertain)],
+        &[("src/lib.rs", FIXED)],
+    );
+    let selected = [TestSelector::new("tests/regression.rs", "branchy")];
+    let Integrity::Performed(findings) = integrity::check(repo.path(), "HEAD~1", "HEAD", &selected)
+    else {
+        panic!("integrity was not checked");
+    };
+    assert!(findings.iter().any(|f| {
+        f.severity == Severity::Unchecked
+            && f.code == "checks_may_not_run"
+            && f.message.starts_with("Selected test ")
+    }));
+}

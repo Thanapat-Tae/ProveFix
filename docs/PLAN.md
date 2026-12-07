@@ -323,7 +323,15 @@ reuses a target directory (there is no shared build cache, by design).
   modified or removed), `manifest_not_analyzed`, `analysis_failed`, and two codes for checks that are counted
   but not certain. `helper_resolution_ambiguous` and `checks_may_not_run`: IR3 or IR4 would have fired on the
   certain count, and is avoided only by credit from ambiguous helpers (named in the message) or from code that
-  may not run. Uncertainty therefore never raises confidence silently; it costs an `inconclusive` instead.
+  may not run. Uncertainty normally costs an `inconclusive`. An IR3 fallback for an unselected test
+  is informational when the complete `tests/` inventory (paths, modes and blob ids) is identical and
+  recognized verification configuration is unchanged and resolved. Actual reductions, selected-test
+  adequacy, helper changes, unresolved inputs and runtime tampering retain their existing severity.
+  Explicitly and automatically selected tests use the same selection check. This exception distinguishes
+  existing uncertainty from a regression; it does not establish that those unselected checks execute.
+  A mode or blob change, a new or deleted path, a recognized configuration change, or an unresolved
+  verification input prevents the exception. The analysis remains limited to its supported test inputs
+  and does not infer arbitrary behavior in production code, macros, or external helpers.
   Outside `tests/` (only `tests/` is overlaid, so everything else may differ between the two runs):
   `test_helper_changed`, a file changed under a path dev-dependency, `[patch]` or `[replace]` crate of the
   root package that is not also a normal or build dependency (a test-utility crate; `workspace = true` is

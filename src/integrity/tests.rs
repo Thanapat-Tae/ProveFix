@@ -22,7 +22,7 @@ fn compare(
         .map(|(p, n)| TestSelector::new(*p, *n))
         .collect();
     let mut out = Findings::default();
-    compare_tests(&snap(base), &snap(cand), &selected, &mut out);
+    compare_tests(&snap(base), &snap(cand), &selected, false, &mut out);
     out.finish()
 }
 

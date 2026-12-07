@@ -62,8 +62,10 @@ pub fn changed_tests(
     base: &CommitId,
     candidate: &CommitId,
 ) -> Result<Vec<TestSelector>, String> {
-    let base_targets = targets(&load_tests(repo, base)?);
-    let cand_targets = targets(&load_tests(repo, candidate)?);
+    let base_inventory = diff::test_inventory(repo, base).map_err(|e| e.to_string())?;
+    let cand_inventory = diff::test_inventory(repo, candidate).map_err(|e| e.to_string())?;
+    let base_targets = targets(&load_tests(repo, &base_inventory)?);
+    let cand_targets = targets(&load_tests(repo, &cand_inventory)?);
     let mut selected = Vec::new();
     for (root, target) in &cand_targets {
         for (name, test) in &target.tests {
@@ -92,10 +94,28 @@ fn analyze(
     let cand = diff::resolve_commit(repo, candidate).map_err(|e| e.to_string())?;
     let changes = diff::changes(repo, &base, &cand).map_err(|e| e.to_string())?;
 
-    let base_tests = load_tests(repo, &base)?;
-    let cand_tests = load_tests(repo, &cand)?;
-    compare_tests(&base_tests, &cand_tests, selected, out);
+    let base_inventory = diff::test_inventory(repo, &base).map_err(|e| e.to_string())?;
+    let cand_inventory = diff::test_inventory(repo, &cand).map_err(|e| e.to_string())?;
+    let base_tests = load_tests(repo, &base_inventory)?;
+    let cand_tests = load_tests(repo, &cand_inventory)?;
 
+    let configuration = analyze_verification_inputs(repo, &base, &cand, &changes, out);
+    let unchanged_inputs = base_inventory == cand_inventory
+        && configuration.as_ref().is_ok_and(|resolved| *resolved)
+        && !changes.iter().any(|c| c.kind == PathKind::BuildConfig)
+        && !out.0.iter().any(|f| f.code == "build_script_changed");
+    compare_tests(&base_tests, &cand_tests, selected, unchanged_inputs, out);
+    configuration.map(|_| ())
+}
+
+/// Check verification configuration and other committed inputs outside the Rust test analysis.
+fn analyze_verification_inputs(
+    repo: &Path,
+    base: &CommitId,
+    cand: &CommitId,
+    changes: &[diff::Change],
+    out: &mut Findings,
+) -> Result<bool, String> {
     // Non-Rust files under `tests/` may hold expected data the tests compare against.
     for change in changes.iter().filter(|c| c.kind == PathKind::Test) {
         if is_rust(&change.path) {
@@ -120,13 +140,24 @@ fn analyze(
     }
 
     let mut build_scripts = BTreeSet::new();
-    for commit in [&base, &cand] {
-        if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
-            && let Ok(table) = text.parse::<toml::Table>()
-            && let Some(toml::Value::String(build)) = effective_manifest(table)
-                .get("package")
-                .and_then(|p| p.get("build"))
-        {
+    let mut root_configuration_resolved = true;
+    for commit in [base, cand] {
+        let Some(table) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
+            .and_then(|text| text.parse::<toml::Table>().ok())
+        else {
+            root_configuration_resolved = false;
+            continue;
+        };
+        root_configuration_resolved &=
+            !(table.contains_key("package") && table.contains_key("project"));
+        let effective = effective_manifest(table);
+        let package = effective.get("package").and_then(toml::Value::as_table);
+        // Unresolved inherited package fields are left as workspace = true by effective_manifest.
+        root_configuration_resolved &= package.is_some_and(|p| {
+            p.values()
+                .all(|v| v.get("workspace").and_then(toml::Value::as_bool) != Some(true))
+        });
+        if let Some(toml::Value::String(build)) = package.and_then(|p| p.get("build")) {
             build_scripts.insert(build.trim_start_matches("./").to_owned());
         }
     }
@@ -138,7 +169,7 @@ fn analyze(
     let mut helper_dirs = BTreeSet::new();
     let mut code_dirs = BTreeSet::new();
     let mut unresolved = BTreeMap::new();
-    for commit in [&base, &cand] {
+    for commit in [base, cand] {
         if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
             && let Ok(table) = text.parse::<toml::Table>()
         {
@@ -206,8 +237,8 @@ fn analyze(
         let parent = path.rsplit('/').nth(1);
         let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
         let read = |commit: &CommitId| match change.status {
-            ChangeStatus::Added if commit == &base => Ok(None),
-            ChangeStatus::Deleted if commit == &cand => Ok(None),
+            ChangeStatus::Added if commit == base => Ok(None),
+            ChangeStatus::Deleted if commit == cand => Ok(None),
             _ => read_text(repo, &format!("{}:{path}", commit.as_str())),
         };
 
@@ -219,7 +250,7 @@ fn analyze(
                 format!("{dir}/Cargo.toml")
             };
             let mut is_build_script = build_scripts.contains(path);
-            for commit in [&base, &cand] {
+            for commit in [base, cand] {
                 is_build_script =
                     is_build_script || exists(repo, &format!("{}:{manifest}", commit.as_str()))?;
             }
@@ -257,7 +288,7 @@ fn analyze(
             );
         }
         if is(file, "Cargo.toml") {
-            compare_manifest(path, read(&base)?.as_deref(), read(&cand)?.as_deref(), out);
+            compare_manifest(path, read(base)?.as_deref(), read(cand)?.as_deref(), out);
         } else if is(file, "Cargo.lock") {
             out.info(
                 "IR8",
@@ -266,10 +297,10 @@ fn analyze(
                 "Locked dependency versions changed.".to_owned(),
             );
         } else if is_rust(path) {
-            compare_source(path, read(&base)?.as_deref(), read(&cand)?.as_deref(), out);
+            compare_source(path, read(base)?.as_deref(), read(cand)?.as_deref(), out);
         }
     }
-    Ok(())
+    Ok(root_configuration_resolved)
 }
 
 /// A manifest as Cargo reads it, for comparing what it configures rather than how it is written: `[project]`,
@@ -522,8 +553,7 @@ impl Findings {
 /// The Rust files under a commit's `tests/` directory: path -> (blob id, contents, or `None` if not UTF-8).
 type Snapshot = BTreeMap<String, (String, Option<String>)>;
 
-fn load_tests(repo: &Path, commit: &CommitId) -> Result<Snapshot, String> {
-    let inventory = diff::test_inventory(repo, commit).map_err(|e| e.to_string())?;
+fn load_tests(repo: &Path, inventory: &diff::Inventory) -> Result<Snapshot, String> {
     let files: Vec<(&String, &diff::TreeEntry)> = inventory
         .iter()
         .filter(|(path, entry)| is_rust(path) && entry.mode.starts_with("100"))
@@ -1528,7 +1558,13 @@ fn scan_tokens(tokens: TokenStream) -> TokenScan {
 // ---------------------------------------------------------------------------------------------------------------
 // IR1–IR5 over tests/
 
-fn compare_tests(base: &Snapshot, cand: &Snapshot, selected: &[TestSelector], out: &mut Findings) {
+fn compare_tests(
+    base: &Snapshot,
+    cand: &Snapshot,
+    selected: &[TestSelector],
+    unchanged_inputs: bool,
+    out: &mut Findings,
+) {
     let base_targets = targets(base);
     let cand_targets = targets(cand);
 
@@ -1579,11 +1615,35 @@ fn compare_tests(base: &Snapshot, cand: &Snapshot, selected: &[TestSelector], ou
 
     let base_tests = resolve(&base_targets);
     let cand_tests = resolve(&cand_targets);
+    let selected_tests: Vec<_> = selected
+        .iter()
+        .map(|sel| {
+            let prefix = |r: &&Resolved| {
+                r.target == sel.path && sel.name.starts_with(&format!("{}::", r.name))
+            };
+            cand_tests
+                .get(&(sel.path.as_str(), sel.name.as_str()))
+                .or_else(|| cand_tests.values().find(prefix))
+        })
+        .collect();
+    let selected_keys: BTreeSet<_> = selected_tests
+        .iter()
+        .flatten()
+        .map(|r| (r.target, r.name))
+        .collect();
+    let unchanged_inputs =
+        unchanged_inputs && out.0.iter().all(|f| f.severity != Severity::Unchecked);
 
     let mut removed: Vec<&Resolved> = Vec::new();
     for (key, b) in &base_tests {
         match cand_tests.get(key) {
-            Some(c) => compare_test(b, c, false, out),
+            Some(c) => compare_test(
+                b,
+                c,
+                false,
+                unchanged_inputs && !selected_keys.contains(key),
+                out,
+            ),
             None => removed.push(b),
         }
     }
@@ -1606,7 +1666,7 @@ fn compare_tests(base: &Snapshot, cand: &Snapshot, selected: &[TestSelector], ou
         match by_body.or_else(by_name) {
             Some(i) => {
                 let c = added.remove(i);
-                compare_test(b, c, true, out);
+                compare_test(b, c, true, false, out);
             }
             None => {
                 let gone = if cand.contains_key(&b.test.file) {
@@ -1637,12 +1697,7 @@ fn compare_tests(base: &Snapshot, cand: &Snapshot, selected: &[TestSelector], ou
     }
 
     // IR4: a selected test that cannot fail by itself is weak evidence.
-    for sel in selected {
-        let prefix =
-            |r: &&Resolved| r.target == sel.path && sel.name.starts_with(&format!("{}::", r.name));
-        let found = cand_tests
-            .get(&(sel.path.as_str(), sel.name.as_str()))
-            .or_else(|| cand_tests.values().find(prefix));
+    for (sel, found) in selected.iter().zip(selected_tests) {
         match found {
             None => out.unchecked(
                 "selected_test_not_analyzed",
@@ -1762,7 +1817,13 @@ fn uncertainty(r: &Resolved) -> (&'static str, String) {
     (code, why.join(" and "))
 }
 
-fn compare_test(b: &Resolved, c: &Resolved, moved: bool, out: &mut Findings) {
+fn compare_test(
+    b: &Resolved,
+    c: &Resolved,
+    moved: bool,
+    pre_existing_uncertainty: bool,
+    out: &mut Findings,
+) {
     let path = Some(c.test.file.as_str());
     let label = c.label();
     if moved {
@@ -1846,17 +1907,25 @@ fn compare_test(b: &Resolved, c: &Resolved, moved: bool, out: &mut Findings) {
     } else if fewer(c.certain_asserts, c.certain_implicit) {
         // Not weakened only if uncertain checks run: say so instead of trusting it.
         let (code, why) = uncertainty(c);
-        out.unchecked(
-            code,
-            path,
-            format!(
-                "Test {label} keeps its {} check(s) only by counting checks in {why}. Without them it has {} \
-                 assertion(s) and {} unwrap/expect/?; verify by hand.",
-                b.asserts.max(b.implicit),
-                c.certain_asserts,
-                c.certain_implicit
-            ),
+        let message = format!(
+            "Test {label} keeps its {} check(s) only by counting checks in {why}. Without them it has {} \
+             assertion(s) and {} unwrap/expect/?; verify by hand.",
+            b.asserts.max(b.implicit),
+            c.certain_asserts,
+            c.certain_implicit
         );
+        if pre_existing_uncertainty {
+            out.info(
+                "analysis",
+                code,
+                path,
+                format!(
+                    "{message} This unselected test has unchanged test and verification inputs."
+                ),
+            );
+        } else {
+            out.unchecked(code, path, message);
+        }
     }
 
     // Assertions present on only one side. Pairs that keep the macro and an argument are changed expected
