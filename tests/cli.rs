@@ -526,36 +526,40 @@ fn kept_worktrees_are_reported_and_removable() {
     );
 }
 
-/// Ctrl-Break (Ctrl-C cannot be sent to another process group on Windows) in the middle of a test run.
-#[cfg(windows)]
-#[test]
-fn interrupt_stops_the_run_and_removes_its_worktrees() {
-    use std::os::windows::process::CommandExt;
+/// Interrupt `provefix verify` in the middle of a test run. `prepare` adjusts the command; `send` delivers the
+/// interrupt and returns false if it cannot be delivered here (the test is then skipped).
+#[cfg(any(windows, unix))]
+fn interrupt_mid_run(
+    prepare: impl FnOnce(&mut Command),
+    send: impl FnOnce(&std::process::Child) -> bool,
+) {
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    let slow = "#[test]\nfn doubles() {\n    std::thread::sleep(std::time::Duration::from_secs(120));\n    assert_eq!(fixture::double(3), 6);\n}\n";
+    let slow = "#[test]
+fn doubles() {
+    std::thread::sleep(std::time::Duration::from_secs(120));
+    assert_eq!(fixture::double(3), 6);
+}
+";
     let repo = repo(
         &[("src/lib.rs", BUGGY)],
         &[("src/lib.rs", FIXED), ("tests/regression.rs", slow)],
     );
     let json_path = report_path(&repo, "interrupted.json");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_provefix"))
-        .args([
-            "verify",
-            "--repo",
-            repo.path().to_str().unwrap(),
-            "--base",
-            "HEAD~1",
-            "--candidate",
-            "HEAD",
-        ])
-        .args(["--repeat", "1", "--json", json_path.to_str().unwrap()])
-        .creation_flags(CREATE_NEW_PROCESS_GROUP)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_provefix"));
+    cmd.args([
+        "verify",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--base",
+        "HEAD~1",
+        "--candidate",
+        "HEAD",
+    ])
+    .args(["--repeat", "1", "--json", json_path.to_str().unwrap()])
+    .stdout(std::process::Stdio::piped());
+    prepare(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
 
     // Wait until both worktrees exist and the builds have had time to finish.
     let start = Instant::now();
@@ -572,13 +576,7 @@ fn interrupt_stops_the_run_and_removes_its_worktrees() {
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::sleep(Duration::from_secs(8));
-    // SAFETY: plain Win32 call with a process group id we created.
-    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
-    if sent == 0 {
-        eprintln!(
-            "skipped: no console to send Ctrl-Break through: {}",
-            std::io::Error::last_os_error()
-        );
+    if !send(&child) {
         let _ = child.kill();
         let _ = child.wait();
         return;
@@ -599,6 +597,50 @@ fn interrupt_stops_the_run_and_removes_its_worktrees() {
             .matches("worktree ")
             .count(),
         1
+    );
+}
+
+/// Ctrl-Break (Ctrl-C cannot be sent to another process group on Windows) in the middle of a test run.
+#[cfg(windows)]
+#[test]
+fn interrupt_stops_the_run_and_removes_its_worktrees() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    interrupt_mid_run(
+        |cmd| {
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        },
+        |child| {
+            // SAFETY: plain Win32 call with a process group id we created.
+            let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+            if sent == 0 {
+                eprintln!(
+                    "skipped: no console to send Ctrl-Break through: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            sent != 0
+        },
+    );
+}
+
+/// SIGINT (what Ctrl-C sends) to ProveFix alone, in the middle of a test run. Its builds and tests run in
+/// their own process groups, so only ProveFix's handler sees the signal and it must stop them itself.
+#[cfg(unix)]
+#[test]
+fn interrupt_stops_the_run_and_removes_its_worktrees() {
+    interrupt_mid_run(
+        |_| {},
+        |child| {
+            let status = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .expect("run kill");
+            assert!(status.success(), "kill -INT {} failed", child.id());
+            true
+        },
     );
 }
 

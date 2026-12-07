@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  gate:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Byte-exact checkout on Windows too: tests compare fixture and golden files byte for byte.
+      - name: Disable line-ending conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+          git --version
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      # --locked everywhere: Cargo.lock must already describe the build; nothing is re-resolved.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Clippy (strict)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --all-features
+
+      # The platform-specific mechanisms, run again with output visible. Each named test must have run and
+      # passed on this platform; a test that skips itself (no console for Ctrl-Break) fails this step.
+      - name: Platform-specific checks
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features -- --nocapture \
+            timeout_kills_the_whole_process_tree \
+            interruption_ \
+            interrupt_stops_the_run_and_removes_its_worktrees \
+            checkout_stopped_before_git_records_it_is_cleaned_up \
+            cleanup_ \
+            verify_checks_the_executable_bit \
+            delivery_check_detects_a_moved_or_replaced_report \
+            2>&1 | tee platform.log
+          required=(
+            timeout_kills_the_whole_process_tree
+            interruption_stops_a_checkout_in_progress
+            interruption_kills_the_tree_and_removes_the_worktrees
+            interrupt_stops_the_run_and_removes_its_worktrees
+            checkout_stopped_before_git_records_it_is_cleaned_up
+            cleanup_removes_this_runs_unfinished_record
+            cleanup_reports_a_record_it_cannot_attribute
+            cleanup_leaves_other_records_alone
+            delivery_check_detects_a_moved_or_replaced_report
+          )
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            required+=(verify_checks_the_executable_bit)
+          fi
+          for name in "${required[@]}"; do
+            grep -Eq "^test (.*::)?${name} \.\.\. ok" platform.log || { echo "::error::${name} did not run and pass"; exit 1; }
+          done
+          if grep -q "^skipped:" platform.log; then
+            echo "::error::a platform-specific test skipped itself"; exit 1
+          fi
+
+      - name: Release build
+        run: cargo build --locked --release
+
+      - name: Release binary smoke test
+        run: |
+          bin=target/release/provefix
+          [ "$RUNNER_OS" = "Windows" ] && bin="$bin.exe"
+          ls -l "$bin"
+          "$bin" --help

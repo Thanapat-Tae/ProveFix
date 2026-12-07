@@ -403,8 +403,10 @@ mod imp {
 
     pub(super) fn install_interrupt_handler() -> io::Result<()> {
         for sig in [SIGINT, SIGTERM] {
+            // A function item must become a function pointer before an integer (`function_casts_as_integer`).
+            let handler = handle_signal as extern "C" fn(i32) as usize;
             // SAFETY: `handle_signal` only performs an atomic store.
-            if unsafe { signal(sig, handle_signal as usize) } == SIG_ERR {
+            if unsafe { signal(sig, handler) } == SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
         }
