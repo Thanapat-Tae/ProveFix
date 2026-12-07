@@ -825,60 +825,64 @@ fn report_never_replaces_a_file_created_while_it_is_written() {
         &[("src/lib.rs", BUGGY)],
         &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
     );
-    let mut raced = 0;
-    for trial in 0..6 {
-        let target = report_path(&repo, &format!("race-{trial}.json"));
-        let child = Command::new(env!("CARGO_BIN_EXE_provefix"))
-            .args(verify_args(&repo, target.to_str().unwrap()))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let name = target.file_name().unwrap().to_str().unwrap();
-        let temp = target.with_file_name(format!(".{name}.provefix-{}.tmp", child.id()));
-        // Create an unrelated file at the path as soon as the report's temporary file exists.
-        let mut created = false;
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(600) {
-            if temp.exists() {
-                created = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, b"unrelated"))
-                    .is_ok();
-                break;
-            }
-            if target.exists() {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let out = child.wait_with_output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let contents = std::fs::read_to_string(&target).unwrap();
-        if created {
-            raced += 1;
-            assert_eq!(contents, "unrelated", "the unrelated file was replaced");
-            assert_eq!(out.status.code(), Some(4), "{stderr}");
-            assert!(stderr.contains("it was kept"), "{stderr}");
-        } else {
-            assert!(contents.contains("\"schema\": \"provefix.report\""));
-            assert_eq!(out.status.code(), Some(0), "{stderr}");
-        }
-        // No temporary or set-aside file is left next to the report.
-        let siblings: Vec<_> = std::fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains(".provefix-"))
-            .collect();
-        assert!(siblings.is_empty(), "{siblings:?}");
-        if raced > 0 {
-            break;
-        }
+    let target = report_path(&repo, "race.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .args(verify_args(&repo, target.to_str().unwrap()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The path is checked before the run starts. Once the run has created a worktree, that check has passed:
+    // create an unrelated file at the path then, before the report is written.
+    let records = repo.path().join(".git").join("worktrees");
+    let start = std::time::Instant::now();
+    while !records.exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(600));
+        std::thread::yield_now();
     }
-    assert!(raced > 0, "the write window was never hit in 6 trials");
+    std::fs::write(&target, "unrelated").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "unrelated",
+        "the unrelated file was replaced"
+    );
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    // Found by the check just before writing, or by `create_new` if it appeared after that check.
+    assert!(
+        stderr.contains("already exists") || stderr.contains("it was kept"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn report_never_publishes_or_removes_a_file_it_did_not_create() {
+    // Acceptance review: the report was written to `.<name>.provefix-<pid>.tmp`, then hard-linked to the path
+    // and removed by name. A process that replaced the temporary file got its own file published as the
+    // report, then deleted. The report is now written only through the handle that created it.
+    let repo = repo(
+        &[("src/lib.rs", BUGGY)],
+        &[("src/lib.rs", FIXED), ("tests/regression.rs", ONE_CHECK)],
+    );
+    let target = report_path(&repo, "owned.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_provefix"))
+        .args(verify_args(&repo, target.to_str().unwrap()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let foreign = target.with_file_name(format!(".owned.json.provefix-{}.tmp", child.id()));
+    std::fs::write(&foreign, "unrelated").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "unrelated");
+    let report = std::fs::read_to_string(&target).unwrap();
+    assert!(
+        report.contains("\"schema\": \"provefix.report\""),
+        "{report}"
+    );
 }
 
 #[test]

@@ -131,7 +131,8 @@ fn analyze(
     }
 
     // Only tests/ is overlaid, so test helpers in other crates differ between the two runs and are not
-    // analyzed: a change to them makes the analysis incomplete. A dev-dependency (or patch) whose code is not
+    // analyzed: a change to them makes the analysis incomplete. `[patch]` and `[replace]` crates count as
+    // helpers unless they are also direct dependencies. Any path dependency (of every kind) whose code is not
     // in the commits, or cannot be placed in them, makes it incomplete whether or not anything changed.
     let mut helper_dirs = BTreeSet::new();
     let mut code_dirs = BTreeSet::new();
@@ -140,19 +141,28 @@ fn analyze(
         if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
             && let Ok(table) = text.parse::<toml::Table>()
         {
-            let (dirs, bad) = path_dependencies(&table, "dev-dependencies");
-            for dir in &dirs {
-                if let Some(link) = linked_component(repo, commit, dir)? {
-                    unresolved.insert(
-                        dir.clone(),
-                        format!("`{link}` is a symbolic link in commit {}", commit.as_str()),
-                    );
+            for kind in [
+                "dependencies",
+                "build-dependencies",
+                "dev-dependencies",
+                "patch",
+            ] {
+                let (dirs, bad) = path_dependencies(&table, kind);
+                unresolved.extend(bad);
+                for dir in &dirs {
+                    if let Some(link) = linked_component(repo, commit, dir)? {
+                        unresolved.insert(
+                            dir.clone(),
+                            format!("`{link}` is a symbolic link in commit {}", commit.as_str()),
+                        );
+                    }
+                }
+                if matches!(kind, "dependencies" | "build-dependencies") {
+                    code_dirs.extend(dirs);
+                } else {
+                    helper_dirs.extend(dirs);
                 }
             }
-            helper_dirs.extend(dirs);
-            unresolved.extend(bad);
-            unresolved.extend(path_dependencies(&table, "patch").1);
-            code_dirs.extend(path_dependencies(&table, "dependencies").0);
         }
     }
     for (name, reason) in &unresolved {

@@ -277,3 +277,61 @@ fn helper_directory_reached_through_a_symbolic_link_is_unresolved() {
         unresolved[0].message
     );
 }
+
+#[test]
+fn every_kind_of_path_dependency_is_checked_for_links_and_escapes() {
+    // Acceptance review: only `[dev-dependencies]` paths were checked for symbolic links, and only
+    // dev-dependencies, `[patch]` and `[replace]` for absolute or escaping paths. A `[patch]` (or direct
+    // dependency) path through a tracked link to an outside crate gave `evidence_backed`.
+    let sections = [
+        "[dev-dependencies]\nhelper = \"=0.1.0\"\n\n[patch.crates-io]\nhelper = { path = \"PATH\" }\n",
+        "[replace]\n\"helper:0.1.0\" = { path = \"PATH\" }\n",
+        "[dependencies]\nhelper = { path = \"PATH\" }\n",
+        "[build-dependencies]\nhelper = { path = \"PATH\" }\n",
+        "[target.'cfg(unix)'.dependencies]\nhelper = { path = \"PATH\" }\n",
+    ];
+    for section in sections {
+        for path in ["linked-helper", "../outside-helper"] {
+            let mut repo = FixtureRepo::with_crate();
+            let manifest = format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{}",
+                section.replace("PATH", path)
+            );
+            repo.write("Cargo.toml", &manifest);
+            repo.commit("baseline");
+            let target = repo.hash_blob("../outside-helper");
+            repo.stage_entry("120000", &target, b"linked-helper")
+                .stage_only("tests/regression.rs", ONE_CHECK);
+            repo.commit_index("candidate");
+            let findings = check(&repo);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.code == "dev_dependency_unresolved"),
+                "{section} {path}: {findings:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn changed_patch_crate_in_the_repository_makes_the_analysis_incomplete() {
+    // Acceptance review: a `[patch]` crate is compiled from the same directory in both runs, like a path
+    // dev-dependency, so a change to it is not part of the differential.
+    let mut repo = FixtureRepo::with_crate();
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nhelper = \"=0.1.0\"\n\n[patch.crates-io]\nhelper = { path = \"vendor/helper\" }\n";
+    repo.write("Cargo.toml", manifest);
+    repo.write("vendor/helper/src/lib.rs", "pub fn check(_: i32) {}\n");
+    repo.commit("baseline");
+    repo.write(
+        "vendor/helper/src/lib.rs",
+        "pub fn check(x: i32) { assert_eq!(x, 1); }\n",
+    );
+    repo.write("tests/regression.rs", ONE_CHECK);
+    repo.commit("candidate");
+    let findings = check(&repo);
+    assert!(
+        findings.iter().any(|f| f.code == "test_helper_changed"),
+        "{findings:?}"
+    );
+}

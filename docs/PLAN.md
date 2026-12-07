@@ -317,12 +317,14 @@ reuses a target directory (there is no shared build cache, by design).
   certain count, and is avoided only by credit from ambiguous helpers (named in the message) or from code that
   may not run. Uncertainty therefore never raises confidence silently; it costs an `inconclusive` instead.
   Outside `tests/` (only `tests/` is overlaid, so everything else may differ between the two runs):
-  `test_helper_changed`, a file changed under a path dev-dependency of the root package that is not also a
-  normal dependency (a test-utility crate; `workspace = true` is followed; paths are normalized lexically, so
-  `helper/../helper` is `helper`, and matched case-insensitively, as Cargo resolves `Helper` to `helper/` on
-  Windows and macOS), `dev_dependency_unresolved`, a path dev-dependency, `[patch]` or `[replace]` entry whose
-  code cannot be placed in the commits (a path that is absolute or leaves the repository, a `path` that is not
-  a string, or a directory reached through a symbolic link tracked in the commit), and
+  `test_helper_changed`, a file changed under a path dev-dependency, `[patch]` or `[replace]` crate of the
+  root package that is not also a normal or build dependency (a test-utility crate; `workspace = true` is
+  followed; paths are normalized lexically, so `helper/../helper` is `helper`, and matched
+  case-insensitively, as Cargo resolves `Helper` to `helper/` on Windows and macOS),
+  `dev_dependency_unresolved`, a path dependency of any kind (`[dependencies]`, `[build-dependencies]`,
+  `[dev-dependencies]`, each also per target, `[patch]` and `[replace]`) whose code cannot be placed in the
+  commits (a path that is absolute or leaves the repository, a `path` that is not a string, or a directory
+  reached through a symbolic link tracked in the commit), and
   `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` (also per target).
   `dev_dependency_unresolved` is reported whether or not anything changed: such code is live on disk, outside
   both commits, so the runs can use checks that neither commit contains. Gaps in a target are reported only when the
@@ -351,9 +353,11 @@ Inconclusive rather than suspicious, but still a cost to legitimate code (pinned
   `thread::spawn(|| ..)`), async blocks or `#[cfg(..)]` statements, or a test whose checks move there:
   `checks_may_not_run`;
 - any change to the root `[dev-dependencies]` (even a version bump), and any change to a path
-  dev-dependency: `dev_dependencies_changed`, `test_helper_changed`;
-- every run of a project with a path dev-dependency, `[patch]` or `[replace]` outside the repository (a
-  sibling checkout, a vendored directory elsewhere): `dev_dependency_unresolved`.
+  dev-dependency or to an in-repository `[patch]`/`[replace]` crate, even one that patches a normal
+  dependency: `dev_dependencies_changed`, `test_helper_changed`;
+- every run of a project with a path dependency of any kind, `[patch]` or `[replace]` outside the repository
+  or reached through a tracked symbolic link (a sibling checkout, a vendored directory elsewhere):
+  `dev_dependency_unresolved`.
 
 ### Known false negatives (weakening not flagged suspicious)
 
@@ -442,13 +446,14 @@ by `removed_nan_self_check_is_a_removed_assertion` (CLI) and unit tests.
   (canonicalized). The path must not be inside the repository path, its top level, its git directory, its
   common git directory (which holds every linked worktree's administrative directory) or any worktree from
   `git worktree list`. **Nothing that exists is replaced or removed:** if anything is at the path (a file,
-  an earlier report, a directory, a link), the run does not start (exit 4). The report is written to a new
-  file next to the path, `.<name>.provefix-<pid>.tmp` (`create_new`, so an existing file or link there makes
-  the write fail instead), synced, then published without replacing anything: a hard link to the path, which
-  fails if anything is there (where hard links are unsupported, a `create_new` copy). The temporary file,
-  which this process created, is then removed. A file or link that appears at the path while the report is
-  written is therefore kept, and the run exits 4 (tested end to end: a second process creates a file at the
-  path as soon as the temporary file exists). The summary names the report only after it was written. With `--json -`, a report that cannot be written to standard
+  an earlier report, a directory, a link), the run does not start (exit 4). The report file is created at
+  the path with `create_new` (an existing file or link there makes it fail) and written and synced through
+  that handle. No other file is created, and ProveFix never removes, renames or links a file by name, so it
+  never publishes or deletes a file it cannot prove it created. A file or link that appears at the path
+  while the run is in progress is therefore kept, and the run exits 4 (tested end to end: a second process
+  creates a file at the path once the run has started). If writing fails after the file was created, the
+  file is emptied through its handle and left for the user to remove (the error names it); readers can see
+  a partly written report until the run ends. The summary names the report only after it was written. With `--json -`, a report that cannot be written to standard
   output (a closed pipe) is an error: exit 4.
 - **Interruption.** The CLI installs `run::install_interrupt_handler` and passes the flag to `run`. Ctrl-C or
   Ctrl-Break kills the running processes, removes the worktrees (even with `--keep-worktrees`), writes the
@@ -501,6 +506,17 @@ probe defect depends on the environment and has no failing-before test).
 | Replacing an earlier report moved it to `.<name>.provefix-<pid>.old`, deleting a file already there | unrelated file deleted, exit 0 | existing destinations are refused; nothing is replaced | `report_never_removes_files_next_to_it`, `report_never_replaces_an_existing_file` |
 | A checkout timed out before git registered the worktree: reported `is not a working tree`, run root kept | leftover, root kept | clean | `checkout_stopped_before_git_records_it_is_cleaned_up`, `cleanup_*` unit tests |
 | The test's PID probe took a failed `tasklist` query as "process ended" | false pass possible | a failed query panics, and the probe must first see the test's own process | (test helper) |
+
+### Acceptance review fixes
+
+The acceptance review of `346b349` confirmed the five re-audit fixes and found two more gaps. Each new
+regression test failed on `346b349` and passes now; Codex's reproductions (`acceptance-patch-link.ps1`,
+`acceptance-report.py`) were rerun against the release build.
+
+| Finding | Before | After | Test |
+|---|---|---|---|
+| Only `[dev-dependencies]` paths were checked for tracked symbolic links, and `[dependencies]`/`[build-dependencies]` paths were not checked at all: a `[patch]` or direct path through a link to a crate outside the commits was used live by both runs | `evidence_backed` | `inconclusive` (`dev_dependency_unresolved`); in-repository `[patch]`/`[replace]` crates are helpers (`test_helper_changed`) | `every_kind_of_path_dependency_is_checked_for_links_and_escapes`, `changed_patch_crate_in_the_repository_makes_the_analysis_incomplete` |
+| The report was written to `.<name>.provefix-<pid>.tmp`, hard-linked to the path and removed by name: a process that replaced the temporary file had its own file published as the report and then deleted | foreign file published and deleted | written only through the handle that created the report; a file at the old temporary name is untouched | `report_never_publishes_or_removes_a_file_it_did_not_create`, `report_never_replaces_a_file_created_while_it_is_written` |
 
 ### Known limitations after Step 5
 

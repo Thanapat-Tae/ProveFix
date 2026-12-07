@@ -354,57 +354,42 @@ fn pipeline(
     (run::execute(&resolved), integrity)
 }
 
-/// Writes the report to `path`, which must not exist: checks the path again, writes a new file next to it
-/// (`create_new`, which never opens an existing file or follows a link), then publishes that file at the path
-/// without replacing anything. Nothing that exists is ever removed or replaced: a file or link that appears at
-/// either name meanwhile is kept, and the write fails.
+/// Writes the report to `path`, which must not exist: checks the path again, then creates the file there with
+/// `create_new` (which never opens an existing file or follows a link) and writes it through that handle. No
+/// other file is created, and nothing is ever removed or replaced by name: a file or link that appears at the
+/// path meanwhile is kept, and the write fails. If writing fails after the file was created, the file this
+/// process holds open is emptied through its handle and left in place for the user to remove.
 fn write_report(repo: &Path, path: &Path, contents: &str) -> Result<PathBuf, String> {
     let target = check_report_path(repo, path)?;
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let temp = target.with_file_name(format!(".{name}.provefix-{}.tmp", std::process::id()));
     let fail = |e: io::Error| format!("cannot write the report to {}: {e}", shown(&target));
-    let mut file = fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temp)
-        .map_err(fail)?;
+        .open(&target)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "a file appeared at {} while the report was being written; it was kept",
+                shown(&target)
+            ));
+        }
+        Err(e) => return Err(fail(e)),
+    };
     let written = file
         .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all());
-    drop(file);
-    // `temp` is the file this process created, so removing it removes nothing else.
-    let published = written.and_then(|()| publish(&temp, &target, contents));
-    let _ = fs::remove_file(&temp);
-    match published {
+    match written {
         Ok(()) => Ok(target),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
-            "a file appeared at {} while the report was being written; it was kept",
-            shown(&target)
-        )),
-        Err(e) => Err(fail(e)),
-    }
-}
-
-/// Make the complete `temp` file appear at `target`, failing with `AlreadyExists` if anything is there. A hard
-/// link is created atomically and never replaces; where links are not supported, a new file is written.
-fn publish(temp: &Path, target: &Path, contents: &str) -> io::Result<()> {
-    match fs::hard_link(temp, target) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)?;
-            let written = file
-                .write_all(contents.as_bytes())
-                .and_then(|()| file.sync_all());
-            if written.is_err() {
-                drop(file);
-                // Created above by this process.
-                let _ = fs::remove_file(target);
-            }
-            written
+        Err(e) => {
+            let emptied = file.set_len(0).and_then(|()| file.sync_all()).is_ok();
+            Err(format!(
+                "{}; the incomplete file {} was left there{}, remove it",
+                fail(e),
+                shown(&target),
+                if emptied { " empty" } else { "" }
+            ))
         }
-        result => result,
     }
 }
 
