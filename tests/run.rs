@@ -737,10 +737,12 @@ fn library_dirs() -> Vec<PathBuf> {
 }
 
 fn has_std_dylib(dir: &Path) -> bool {
+    let prefix = format!("{}std-", std::env::consts::DLL_PREFIX);
     std::fs::read_dir(dir).map_or(false, |entries| {
         entries.filter_map(Result::ok).any(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("std-") && [".dll", ".so", ".dylib"].iter().any(|x| name.ends_with(x))
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(std::env::consts::DLL_SUFFIX)
         })
     })
 }
