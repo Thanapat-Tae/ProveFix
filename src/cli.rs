@@ -358,7 +358,10 @@ fn pipeline(
 /// `create_new` (which never opens an existing file or follows a link) and writes it through that handle. No
 /// other file is created, and nothing is ever removed or replaced by name: a file or link that appears at the
 /// path meanwhile is kept, and the write fails. If writing fails after the file was created, the file this
-/// process holds open is emptied through its handle and left in place for the user to remove.
+/// process holds open is emptied through its handle and left in place for the user to remove. After writing,
+/// the path is checked to still hold this file ([`delivered`]); if another process moved or replaced it, the
+/// run fails rather than naming a report that may not be there. That check narrows the window but cannot close
+/// it: a concurrent rename or replacement right after it is not detected.
 fn write_report(repo: &Path, path: &Path, contents: &str) -> Result<PathBuf, String> {
     let target = check_report_path(repo, path)?;
     let fail = |e: io::Error| format!("cannot write the report to {}: {e}", shown(&target));
@@ -380,7 +383,12 @@ fn write_report(repo: &Path, path: &Path, contents: &str) -> Result<PathBuf, Str
         .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all());
     match written {
-        Ok(()) => Ok(target),
+        Ok(()) if delivered(&file, &target, contents) => Ok(target),
+        Ok(()) => Err(format!(
+            "the report was written, but {} no longer holds it: the file was moved or replaced while the \
+             report was being written. Nothing was removed; check that path before using it",
+            shown(&target)
+        )),
         Err(e) => {
             let emptied = file.set_len(0).and_then(|()| file.sync_all()).is_ok();
             Err(format!(
@@ -391,6 +399,54 @@ fn write_report(repo: &Path, path: &Path, contents: &str) -> Result<PathBuf, Str
             ))
         }
     }
+}
+
+/// Whether `target` still names the file this process created and wrote through `file`: a regular file (not a
+/// link) with the same identity (device and inode on Unix, volume and file index on Windows) and the report's
+/// contents. This detects a destination moved or replaced before the check; nothing can stop it from being
+/// moved or replaced right after, so it is a best-effort check, not an ownership guarantee.
+fn delivered(file: &fs::File, target: &Path, contents: &str) -> bool {
+    if !fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut there) = fs::File::open(target) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    file_id(file).is_some_and(|id| file_id(&there) == Some(id))
+        && io::Read::read_to_end(&mut there, &mut bytes).is_ok()
+        && bytes == contents.as_bytes()
+}
+
+/// The identity of an open file: device and inode.
+#[cfg(unix)]
+fn file_id(file: &fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The identity of an open file: volume serial number and file index.
+#[cfg(windows)]
+fn file_id(file: &fs::File) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of this plain C struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the call, and `info` is a valid, writable out pointer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+    ok.then_some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+/// No portable identity elsewhere: the contents are still compared.
+#[cfg(not(any(unix, windows)))]
+fn file_id(_: &fs::File) -> Option<()> {
+    Some(())
 }
 
 /// The absolute path to write the report to. Refuses a path inside the repository or any worktree linked to it
@@ -680,6 +736,39 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn delivery_check_detects_a_moved_or_replaced_report() {
+        // Acceptance review: a report moved or replaced after it was created was still named as written.
+        let dir = std::env::temp_dir().join(format!("provefix-delivery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.json");
+        let create = || {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .unwrap();
+            file.write_all(b"report").unwrap();
+            file
+        };
+        let file = create();
+        assert!(delivered(&file, &target, "report"));
+        assert!(!delivered(&file, &target, "other contents"));
+        // Moved away: nothing at the path.
+        fs::rename(&target, dir.join("moved.json")).unwrap();
+        assert!(!delivered(&file, &target, "report"));
+        // Replaced by a different file with the same contents.
+        fs::write(&target, "report").unwrap();
+        assert!(!delivered(&file, &target, "report"));
+        // The new file is itself delivered.
+        fs::remove_file(&target).unwrap();
+        let other = create();
+        assert!(delivered(&other, &target, "report"));
+        drop((file, other));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn verify_args(list: &[&str]) -> Result<VerifyArgs, String> {

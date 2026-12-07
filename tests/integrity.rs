@@ -315,6 +315,69 @@ fn every_kind_of_path_dependency_is_checked_for_links_and_escapes() {
 }
 
 #[test]
+fn legacy_dependency_spellings_are_checked_like_the_canonical_ones() {
+    // Acceptance review of `770881b`: Cargo still accepts `dev_dependencies` and `build_dependencies` (before
+    // edition 2024), also per target. Only the hyphenated spellings were read, so a legacy table bypassed
+    // every dependency check.
+    let unresolved = [
+        "[dev_dependencies]\nhelper = { path = \"PATH\" }\n",
+        "[build_dependencies]\nhelper = { path = \"PATH\" }\n",
+        "[target.'cfg(unix)'.dev_dependencies]\nhelper = { path = \"PATH\" }\n",
+        "[target.'cfg(windows)'.build_dependencies]\nhelper = { path = \"PATH\" }\n",
+    ];
+    for section in unresolved {
+        for path in ["linked-helper", "../outside-helper"] {
+            let mut repo = FixtureRepo::with_crate();
+            let manifest = format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{}",
+                section.replace("PATH", path)
+            );
+            repo.write("Cargo.toml", &manifest);
+            repo.commit("baseline");
+            let target = repo.hash_blob("../outside-helper");
+            repo.stage_entry("120000", &target, b"linked-helper")
+                .stage_only("tests/regression.rs", ONE_CHECK);
+            repo.commit_index("candidate");
+            let findings = check(&repo);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.code == "dev_dependency_unresolved"),
+                "{section} {path}: {findings:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_dev_dependency_changes_make_the_analysis_incomplete() {
+    // A helper crate declared under `[dev_dependencies]` (or per target) is a helper like any other, and a
+    // change to the legacy table itself is a dev-dependency change.
+    for table in ["dev_dependencies", "target.'cfg(any())'.dev_dependencies"] {
+        let mut repo = FixtureRepo::with_crate();
+        let manifest = |version: &str| {
+            format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[{table}]\ntestutil = {{ path = \"testutil\" }}\nother = \"{version}\"\n"
+            )
+        };
+        repo.write("Cargo.toml", &manifest("1"));
+        repo.write(
+            "testutil/src/lib.rs",
+            "pub fn check(x: i32) { assert_eq!(x, 1); }\n",
+        );
+        repo.commit("baseline");
+        repo.write("Cargo.toml", &manifest("2"));
+        repo.write("testutil/src/lib.rs", "pub fn check(_: i32) {}\n");
+        repo.write("tests/regression.rs", ONE_CHECK);
+        repo.commit("candidate");
+        let codes: Vec<String> = check(&repo).into_iter().map(|f| f.code).collect();
+        for code in ["test_helper_changed", "dev_dependencies_changed"] {
+            assert!(codes.iter().any(|c| c == code), "{table}: {codes:?}");
+        }
+    }
+}
+
+#[test]
 fn changed_patch_crate_in_the_repository_makes_the_analysis_incomplete() {
     // Acceptance review: a `[patch]` crate is compiled from the same directory in both runs, like a path
     // dev-dependency, so a change to it is not part of the differential.

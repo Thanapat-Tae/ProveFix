@@ -271,7 +271,18 @@ fn analyze(
     Ok(())
 }
 
-/// The path dependencies in a manifest's `kind` tables (top level and `[target.*]`; for `"patch"`, every
+/// Every spelling Cargo accepts for the dependency table `kind`: the canonical name and, for dev- and build-
+/// dependencies, the legacy `dev_dependencies` and `build_dependencies` (accepted, with a warning, before
+/// edition 2024). Each spelling is read wherever the canonical one is, so a legacy table is never skipped.
+fn spellings(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "dev-dependencies" => &["dev-dependencies", "dev_dependencies"],
+        "build-dependencies" => &["build-dependencies", "build_dependencies"],
+        _ => &["dependencies"],
+    }
+}
+
+/// The path dependencies in a manifest's `kind` tables, in every spelling (top level and `[target.*]`; for `"patch"`, every
 /// `[patch.*]` table and `[replace]`), following `workspace = true` to `[workspace.dependencies]`: the
 /// repository-relative directories, normalized lexically (`.` and `..`, as Cargo joins them), and the names of
 /// those that cannot be placed in the repository, with the reason. A path that is absolute or leaves the
@@ -293,14 +304,16 @@ fn path_dependencies(
         );
         tables.extend(manifest.get("replace").and_then(table));
     } else {
-        tables.extend(manifest.get(kind).and_then(table));
-        for platform in manifest
-            .get("target")
-            .and_then(table)
-            .into_iter()
-            .flat_map(|t| t.values())
-        {
-            tables.extend(platform.get(kind).and_then(table));
+        for key in spellings(kind) {
+            tables.extend(manifest.get(*key).and_then(table));
+            for platform in manifest
+                .get("target")
+                .and_then(table)
+                .into_iter()
+                .flat_map(|t| t.values())
+            {
+                tables.extend(platform.get(*key).and_then(table));
+            }
         }
     }
     let workspace = manifest
@@ -2011,12 +2024,18 @@ fn compare_manifest(path: &str, base: Option<&str>, cand: Option<&str>, out: &mu
     // The root package's dev-dependencies are the libraries its tests verify with. A change to them (a new
     // assertion library, a different version, another helper crate) is not analyzed.
     let dev = |t: &toml::Table| {
+        let tables = |get: &dyn Fn(&str) -> Option<toml::Value>| {
+            spellings("dev-dependencies")
+                .iter()
+                .map(|k| get(k))
+                .collect::<Vec<_>>()
+        };
         let platforms = t.get("target").and_then(toml::Value::as_table).map(|p| {
             p.iter()
-                .map(|(k, v)| (k.clone(), v.get("dev-dependencies").cloned()))
+                .map(|(k, v)| (k.clone(), tables(&|s| v.get(s).cloned())))
                 .collect::<Vec<_>>()
         });
-        (t.get("dev-dependencies").cloned(), platforms)
+        (tables(&|s| t.get(s).cloned()), platforms)
     };
     if path == "Cargo.toml" && dev(&b) != dev(&c) {
         out.unchecked(
@@ -2064,7 +2083,9 @@ fn compare_manifest(path: &str, base: Option<&str>, cand: Option<&str>, out: &mu
     for key in [
         "dependencies",
         "dev-dependencies",
+        "dev_dependencies",
         "build-dependencies",
+        "build_dependencies",
         "target",
         "patch",
         "replace",

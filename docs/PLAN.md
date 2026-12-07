@@ -322,10 +322,12 @@ reuses a target directory (there is no shared build cache, by design).
   followed; paths are normalized lexically, so `helper/../helper` is `helper`, and matched
   case-insensitively, as Cargo resolves `Helper` to `helper/` on Windows and macOS),
   `dev_dependency_unresolved`, a path dependency of any kind (`[dependencies]`, `[build-dependencies]`,
-  `[dev-dependencies]`, each also per target, `[patch]` and `[replace]`) whose code cannot be placed in the
+  `[dev-dependencies]`, each also per target and in Cargo's legacy spellings `[build_dependencies]` and
+  `[dev_dependencies]`, `[patch]` and `[replace]`) whose code cannot be placed in the
   commits (a path that is absolute or leaves the repository, a `path` that is not a string, or a directory
   reached through a symbolic link tracked in the commit), and
-  `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` (also per target).
+  `dev_dependencies_changed`, a change to the root manifest's `[dev-dependencies]` or `[dev_dependencies]`
+  (also per target).
   `dev_dependency_unresolved` is reported whether or not anything changed: such code is live on disk, outside
   both commits, so the runs can use checks that neither commit contains. Gaps in a target are reported only when the
   target changed or is selected: an untouched target cannot hide a change. Informational gaps: a source file
@@ -448,12 +450,18 @@ by `removed_nan_self_check_is_a_removed_assertion` (CLI) and unit tests.
   `git worktree list`. **Nothing that exists is replaced or removed:** if anything is at the path (a file,
   an earlier report, a directory, a link), the run does not start (exit 4). The report file is created at
   the path with `create_new` (an existing file or link there makes it fail) and written and synced through
-  that handle. No other file is created, and ProveFix never removes, renames or links a file by name, so it
-  never publishes or deletes a file it cannot prove it created. A file or link that appears at the path
-  while the run is in progress is therefore kept, and the run exits 4 (tested end to end: a second process
-  creates a file at the path once the run has started). If writing fails after the file was created, the
-  file is emptied through its handle and left for the user to remove (the error names it); readers can see
-  a partly written report until the run ends. The summary names the report only after it was written. With `--json -`, a report that cannot be written to standard
+  that handle. No other file is created, and ProveFix never removes, renames or links a file by name. A file
+  or link that appears at the path while the run is in progress is therefore kept, and the run exits 4
+  (tested end to end: a second process creates a file at the path once the run has started). If writing
+  fails after the file was created, the file is emptied through its handle and left for the user to remove
+  (the error names it); readers can see a partly written report until the run ends. After writing, ProveFix
+  checks that the path still names the file it wrote (a regular file with the same identity, the device and
+  inode on Unix or the volume and file index on Windows, and the same contents); if not, the run exits 4
+  and says the destination was moved or replaced. **This is detection, not ownership:** a process with
+  write access to the directory can rename or replace the report at any moment, and a change after the
+  check (Codex's `verify770-report-identity.py` swaps the file right after it is written and synced; every
+  trial landed after the check) is not detected. The report path names where the report was delivered, not
+  a file ProveFix still controls. The summary names the report only after the check. With `--json -`, a report that cannot be written to standard
   output (a closed pipe) is an error: exit 4.
 - **Interruption.** The CLI installs `run::install_interrupt_handler` and passes the flag to `run`. Ctrl-C or
   Ctrl-Break kills the running processes, removes the worktrees (even with `--keep-worktrees`), writes the
@@ -518,11 +526,30 @@ regression test failed on `346b349` and passes now; Codex's reproductions (`acce
 | Only `[dev-dependencies]` paths were checked for tracked symbolic links, and `[dependencies]`/`[build-dependencies]` paths were not checked at all: a `[patch]` or direct path through a link to a crate outside the commits was used live by both runs | `evidence_backed` | `inconclusive` (`dev_dependency_unresolved`); in-repository `[patch]`/`[replace]` crates are helpers (`test_helper_changed`) | `every_kind_of_path_dependency_is_checked_for_links_and_escapes`, `changed_patch_crate_in_the_repository_makes_the_analysis_incomplete` |
 | The report was written to `.<name>.provefix-<pid>.tmp`, hard-linked to the path and removed by name: a process that replaced the temporary file had its own file published as the report and then deleted | foreign file published and deleted | written only through the handle that created the report; a file at the old temporary name is untouched | `report_never_publishes_or_removes_a_file_it_did_not_create`, `report_never_replaces_a_file_created_while_it_is_written` |
 
+### Review of `770881b`
+
+The review of `770881b` confirmed both acceptance fixes and found two remaining issues.
+
+| Finding | Before | After | Test |
+|---|---|---|---|
+| Cargo's legacy spellings `[dev_dependencies]` and `[build_dependencies]` (also per target) were not read: an absolute or linked path there bypassed every dependency check, and a change there was not a dev-dependency change | `evidence_backed` (`integrity_checked: true`) | `inconclusive` (`dev_dependency_unresolved`; `test_helper_changed`, `dev_dependencies_changed`). Every spelling goes through the same `spellings` table | `legacy_dependency_spellings_are_checked_like_the_canonical_ones`, `legacy_dev_dependency_changes_make_the_analysis_incomplete` (both failed on `770881b`) |
+| A report renamed away and replaced after creation was still named as delivered | exit 0 | exit 4 if detected before the final check; a change after it is documented as not preventable | `delivery_check_detects_a_moved_or_replaced_report` (unit test; the end-to-end race always lands after the check) |
+
+Spellings audited against Cargo's manifest format: `dependencies` (no alias), `dev-dependencies` /
+`dev_dependencies`, `build-dependencies` / `build_dependencies`, each at the top level and under
+`[target.<cfg or triple>]`; `[patch.<registry or URL>]`; `[replace]`; `workspace = true` to
+`[workspace.dependencies]`. The legacy underscore forms are rejected by Cargo from edition 2024; reading them
+in any edition only adds findings.
+
 ### Known limitations after Step 5
 
 - Automatic selection only finds tests whose own code changed. A test whose helper changed, an existing test
   that already covers the bug, or `rstest`/`test_case` cases (libtest names them differently) must be named
   with `--test`.
+- Report delivery is checked, not guaranteed: concurrent external renaming or replacement of the report (or
+  of a directory on its path) cannot be fully prevented, and a change after the final identity check is
+  not detected. Path dependencies declared only in workspace member manifests are not read (only the root
+  `Cargo.toml`), and the legacy `[project]` spelling of `[package]` is not read.
 - Report-path races are narrowed, not closed: no existing file is ever replaced or removed, but if a directory
   on the path is replaced by a link or junction between the final check and the write, the report can land
   where that link points. Re-running with the same `--json` path fails until the earlier report is removed.
