@@ -110,7 +110,10 @@ pub fn main(args: Vec<OsString>) -> i32 {
         }
         Ok(Command::Verify(args)) => verify(args),
         Err(message) => {
-            eprintln!("provefix: error: {message}\nRun `provefix --help` for usage.");
+            eprintln!(
+                "provefix: error: {}\nRun `provefix --help` for usage.",
+                crate::printable(&message)
+            );
             EXIT_ERROR
         }
     }
@@ -247,7 +250,7 @@ fn verify(args: VerifyArgs) -> i32 {
     if let Some(JsonOut::File(path)) = &args.json
         && let Err(message) = check_report_path(&args.repo, path)
     {
-        eprintln!("provefix: error: {message}");
+        eprintln!("provefix: error: {}", crate::printable(&message));
         return EXIT_ERROR;
     }
     let selection = if args.tests.is_empty() {
@@ -277,7 +280,7 @@ fn verify(args: VerifyArgs) -> i32 {
         match write_report(&args.repo, path, &report.to_json_string()) {
             Ok(path) => written = Some(path),
             Err(message) => {
-                eprintln!("provefix: error: {message}");
+                eprintln!("provefix: error: {}", crate::printable(&message));
                 code = EXIT_ERROR;
             }
         }
@@ -461,7 +464,7 @@ fn protected_dirs(repo: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The human-readable summary.
+/// The human-readable summary, with control characters escaped (see [`crate::printable`]).
 fn summarize(report: &report::Report, json_path: Option<&Path>) -> String {
     let j = report.json();
     let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
@@ -648,7 +651,8 @@ fn summarize(report: &report::Report, json_path: Option<&Path>) -> String {
     if let Some(path) = json_path {
         let _ = writeln!(out, "report: {}", shown(path));
     }
-    out
+    // The summary quotes test source, compiler and build-script output: none of it may drive the terminal.
+    crate::printable(&out)
 }
 
 fn truncate(text: &str, max: usize) -> String {

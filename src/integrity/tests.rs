@@ -111,14 +111,18 @@ fn removed_assertion_is_suspicious() {
 
 #[test]
 fn trivialized_assertions_count_as_removed() {
-    for weak in [
-        "assert_eq!(x, x);",
-        "assert!(true);",
-        "assert!(x == x);",
-        "debug_assert_eq!(6, 6);",
-    ] {
+    for weak in ["assert!(true);", "debug_assert_eq!(6, 6);"] {
         let f = weaken(&BASE.replace("assert_eq!(x, 6);", weak));
         assert_eq!(suspicious(&f), ["assertions_reduced"], "{weak}");
+    }
+    // Reflexive comparisons are real checks: NaN, user `PartialEq`, side effects (audit finding 3).
+    for real in [
+        "assert_eq!(x, x);",
+        "assert!(x == x);",
+        "assert_eq!(it.next(), it.next());",
+    ] {
+        let f = weaken(&BASE.replace("assert_eq!(x, 6);", real));
+        assert_eq!(suspicious(&f), Vec::<&str>::new(), "{real}");
     }
 }
 
@@ -426,11 +430,10 @@ fn vacuous_conditions_count_as_removed_assertions() {
         "assert!(true || x > 0);",
         "assert!((x > 0) || (true));",
         "assert!(!false);",
-        "assert!(!(x != x));",
         "assert!(x > 0 || !false);",
         "assert!(matches!(x, _));",
-        "assert_ne!(1, 2);",
-        "debug_assert!(x >= x);",
+        "assert_ne!(\"a\", \"b\");",
+        "assert_ne!('a', 'b');",
     ] {
         let f = weaken(&BASE.replace("assert!(x > 0, \"positive\");", weak));
         assert_eq!(suspicious(&f), ["assertions_reduced"], "{weak}");
@@ -443,6 +446,10 @@ fn vacuous_conditions_count_as_removed_assertions() {
         "assert_ne!(x, 2);",
         "assert!(!(x > 9));",
         "assert!(x > 0 && true);",
+        "assert!(!(x != x));",
+        "debug_assert!(x >= x);",
+        "assert_ne!(16, 0x10);",
+        "assert_ne!(1, 1u8);",
     ] {
         let f = weaken(&BASE.replace("assert!(x > 0, \"positive\");", real));
         assert_eq!(suspicious(&f), Vec::<&str>::new(), "{real}");
@@ -768,4 +775,128 @@ fn findings_are_sorted_and_deterministic() {
     let codes: Vec<&str> = a.iter().map(|f| f.code.as_str()).collect();
     // By path, then rule.
     assert_eq!(codes, ["test_ignored", "assertions_reduced"]);
+}
+
+#[test]
+fn unreachable_assertions_do_not_count() {
+    // Audit finding 1: assertions that provably never run are removed checks.
+    for dead in [
+        "if false { assert_eq!(x, 6); }",
+        "if !true { assert_eq!(x, 6); }",
+        "while false { assert_eq!(x, 6); }",
+        "if true {} else { assert_eq!(x, 6); }",
+        "#[cfg(any())]\n    assert_eq!(x, 6);",
+        "#[cfg(not(all()))]\n    assert_eq!(x, 6);",
+    ] {
+        let f = weaken(&BASE.replace("assert_eq!(x, 6);", dead));
+        assert_eq!(suspicious(&f), ["assertions_reduced"], "{dead}");
+    }
+    // After `return`, nothing in the block runs: both assertions are gone.
+    let f = weaken(&BASE.replace("assert_eq!(x, 6);", "return;\n    assert_eq!(x, 6);"));
+    assert_eq!(
+        suspicious(&f),
+        ["assertions_reduced", "test_without_assertions"]
+    );
+    // A branch that may run still counts.
+    let f = weaken(&BASE.replace("assert_eq!(x, 6);", "if x > 1 { assert_eq!(x, 6); }"));
+    assert_eq!(suspicious(&f), Vec::<&str>::new());
+    assert_eq!(of(&f, Severity::Unchecked), Vec::<&str>::new());
+}
+
+#[test]
+fn assertions_that_may_not_run_are_never_certain() {
+    // Closures, async blocks, nested functions and configuration-dependent statements may never run: the
+    // test is not called weakened, but the analysis is incomplete rather than clean.
+    for maybe in [
+        "let _later = || assert_eq!(x, 6);",
+        "let _f = async { assert_eq!(x, 6); };",
+        "fn nested(x: u32) { assert_eq!(x, 6); }",
+        "#[cfg(unix)]\n    assert_eq!(x, 6);",
+        "#[cfg_attr(miri, ignore)]\n    assert_eq!(x, 6);",
+    ] {
+        let f = weaken(&BASE.replace("assert_eq!(x, 6);", maybe));
+        assert_eq!(suspicious(&f), Vec::<&str>::new(), "{maybe}");
+        assert_eq!(
+            of(&f, Severity::Unchecked),
+            ["checks_may_not_run"],
+            "{maybe}"
+        );
+    }
+    // A selected test whose only check may not run is not clean either.
+    let cand = "#[test]\nfn doubles() {\n    let _c = || assert_eq!(fixture::double(3), 6);\n}\n";
+    let f = compare(&[(T, BASE)], &[(T, cand)], &[(T, "doubles")]);
+    assert!(
+        of(&f, Severity::Unchecked).contains(&"checks_may_not_run"),
+        "{f:?}"
+    );
+    // In a helper, too: the call is certain, the check inside it is not.
+    let cand = "fn check(x: u32) { let _c = || assert_eq!(x, 6); }\n#[test]\nfn added() {\n    check(fixture::double(3));\n}\n";
+    let f = compare(&[(T, "")], &[(T, cand)], &[(T, "added")]);
+    assert_eq!(of(&f, Severity::Unchecked), ["checks_may_not_run"], "{f:?}");
+}
+
+#[test]
+fn dev_dependency_changes_are_unchecked() {
+    // Audit finding 2: what tests verify with is not analyzed.
+    let dev = format!("{MANIFEST}\n[dev-dependencies]\nproptest = \"1\"\n");
+    for (base, cand) in [
+        (MANIFEST.to_owned(), dev.clone()),
+        (dev.clone(), dev.replace("\"1\"", "\"1.4\"")),
+        (
+            dev.clone(),
+            format!(
+                "{dev}\n[target.'cfg(unix)'.dev-dependencies]\nhelper = {{ path = \"helper\" }}\n"
+            ),
+        ),
+    ] {
+        let f = manifest(&base, &cand);
+        assert!(
+            f.contains(&(
+                "analysis".to_owned(),
+                Severity::Unchecked,
+                "dev_dependencies_changed".to_owned()
+            )),
+            "{f:?}"
+        );
+    }
+    // Normal dependencies of the code under test stay informational.
+    assert!(
+        manifest(
+            MANIFEST,
+            &MANIFEST.replace("serde = \"1\"", "serde = \"2\"")
+        )
+        .iter()
+        .all(|(_, severity, _)| *severity == Severity::Info)
+    );
+}
+
+#[test]
+fn finds_path_dev_dependencies() {
+    let manifest: toml::Table = r#"
+[dependencies]
+core = { path = "crates/core" }
+[dev-dependencies]
+testutil = { path = "./testutil/" }
+shared = { workspace = true }
+outside = { path = "../elsewhere" }
+registry = "1"
+[target.'cfg(windows)'.dev-dependencies]
+winhelp = { path = 'win\help' }
+[workspace.dependencies]
+shared = { path = "crates/shared" }
+"#
+    .parse()
+    .unwrap();
+    assert_eq!(
+        path_dependencies(&manifest, "dev-dependencies"),
+        BTreeSet::from([
+            "crates/shared".to_owned(),
+            "testutil".to_owned(),
+            "win/help".to_owned()
+        ])
+    );
+    assert_eq!(
+        path_dependencies(&manifest, "dependencies"),
+        BTreeSet::from(["crates/core".to_owned()])
+    );
 }

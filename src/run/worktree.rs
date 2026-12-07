@@ -215,10 +215,13 @@ impl Drop for Workspace {
         // Reached when a run stops early with an error; the report has nowhere else to go.
         for leftover in self.cleanup().leftovers {
             eprintln!(
-                "provefix: could not remove {}: {}\n  remove it with: {}",
-                leftover.path.display(),
-                leftover.error,
-                leftover.remedy
+                "{}",
+                crate::printable(&format!(
+                    "provefix: could not remove {}: {}\n  remove it with: {}",
+                    leftover.path.display(),
+                    leftover.error,
+                    leftover.remedy
+                ))
             );
         }
     }

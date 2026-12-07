@@ -15,7 +15,7 @@ candidate changes the behaviour this test observes. It does **not** prove the ch
 | `integrity` | Compare test functions between baseline and candidate, and flag weakening or manipulation. |
 | `report` | Combine execution outcomes and integrity findings into a verdict, and produce JSON. |
 
-**Dependencies:** `serde_json` (reading Cargo's JSON output in `run`; also the report), `serde` (report), `syn`
+**Dependencies:** `serde_json` (reading Cargo's JSON output in `run`; also the report), `syn`
 (integrity), and `windows-sys` (Job Objects and the console control handler, Windows only). Each one is added only
 in the step that needs it. Step 1 has no dependencies; Step 2 adds `serde_json` and `windows-sys`. Step 4 adds
 `syn`, `quote` and `proc-macro2` (already `syn`'s own dependencies), and `toml` for `Cargo.toml`.
@@ -261,9 +261,17 @@ reuses a target directory (there is no shared build cache, by design).
   - `#[ignore]`, `#[should_panic]` and its `expected`, and every `cfg`/`cfg_attr` on it, its modules and files;
   - non-trivial assertion macros (`assert*`, `debug_assert*`, `prop_assert*`, `panic`, `unreachable`), found
     also inside macro arguments that parse as expressions. Vacuous assertions do not count: `assert!` of a
-    condition that is syntactically always true (`true`, `!false`, `x == x`, `x <= x`, `c || true`,
-    `true || c`, `!(x != x)`, `matches!(x, _)`, through parentheses), `assert_eq!(x, x)`, and `assert_ne!` of
-    two different literals. Anything involving values (`c && true`, `x > 0 || x == 6`) is kept;
+    condition that is syntactically always true (`true`, `!false`, `c || true`, `true || c`, `matches!(x, _)`,
+    through parentheses), `assert_eq!` of two identical literals, and `assert_ne!` of two string, character or
+    boolean literals with different values. Reflexive comparisons (`x == x`, `assert_eq!(x, x)`) and numeric
+    literals (`16` and `0x10` are equal) are real checks; see the audit note below;
+  - **reachability.** Checks (assertions, implicit checks, calls) that provably never run are not counted:
+    statements after `return`, `break` or `continue` in the same block, the body of `if false`/`while false`
+    (and the `else` of `if true`, for any always-true or always-false condition above), and statements or
+    match arms under a `cfg` that is never true (`cfg(any())`, `cfg(not(all()))`). Checks that may not run are
+    counted toward an upper bound only, never as certain: closures, async blocks, nested functions and impls,
+    and statements or arms under any other `cfg` or `cfg_attr`. Ordinary branches (`if x > 1 { .. }`, `match`
+    arms) count as certain;
   - implicit checks: `unwrap`, `expect`, `unwrap_err`, `expect_err` and `?`;
   - the calls it makes, by kind: `f(..)`/`path::f(..)`, `x.f(..)` and `m!(..)`. Counts include every helper
     reached in the same target, transitively: free functions (as `Fn`), `impl` functions (as `Fn` and
@@ -293,9 +301,14 @@ reuses a target directory (there is no shared build cache, by design).
   `parse_failed` (not UTF-8 or not parseable by `syn`), `module_not_resolved` (`#[path]` or a missing module
   file), `macro_tests_changed` (item-level macro invocations, or `macro_rules!` that emit `#[test]`, differ),
   `include_not_analyzed`, `selected_test_not_analyzed`, `test_data_changed` (a non-Rust file under `tests/`
-  modified or removed), `manifest_not_analyzed`, `analysis_failed`, and `helper_resolution_ambiguous`: IR3 or
-  IR4 would have fired on the certain count and is avoided only by credit from ambiguous helpers, which the
-  message names. Ambiguity therefore never raises confidence silently; it costs an `inconclusive` instead. Gaps in a target are reported only when the
+  modified or removed), `manifest_not_analyzed`, `analysis_failed`, and two codes for checks that are counted
+  but not certain. `helper_resolution_ambiguous` and `checks_may_not_run`: IR3 or IR4 would have fired on the
+  certain count, and is avoided only by credit from ambiguous helpers (named in the message) or from code that
+  may not run. Uncertainty therefore never raises confidence silently; it costs an `inconclusive` instead.
+  Outside `tests/` (only `tests/` is overlaid, so everything else may differ between the two runs):
+  `test_helper_changed`, a file changed under a path dev-dependency of the root package that is not also a
+  normal dependency (a test-utility crate; `workspace = true` is followed), and `dev_dependencies_changed`, a
+  change to the root manifest's `[dev-dependencies]` (also per target). Gaps in a target are reported only when the
   target changed or is selected: an untouched target cannot hide a change. Informational gaps: a source file
   that does not parse (`source_not_analyzed`), a Rust file under `tests/` that no target reaches
   (`unreached_test_file_changed`), an added test data file (`test_data_added`).
@@ -313,9 +326,15 @@ reuses a target directory (there is no shared build cache, by design).
 - A selected test whose only check is in code the analysis does not see (a helper in another crate, an
   assertion inside a closure passed to an external function): `test_without_assertions`.
 
-Inconclusive rather than suspicious, but still a cost to legitimate code: assertions moved into a method
-(`ctx.check(..)`) or into one of several same-named helpers give `helper_resolution_ambiguous` (pinned by
-unit tests).
+Inconclusive rather than suspicious, but still a cost to legitimate code (pinned by unit tests):
+
+- assertions moved into a method (`ctx.check(..)`) or into one of several same-named helpers:
+  `helper_resolution_ambiguous`;
+- a selected test whose only checks are in closures (`v.iter().for_each(|x| assert!(..))`,
+  `thread::spawn(|| ..)`), async blocks or `#[cfg(..)]` statements, or a test whose checks move there:
+  `checks_may_not_run`;
+- any change to the root `[dev-dependencies]` (even a version bump), and any change to a path
+  dev-dependency: `dev_dependencies_changed`, `test_helper_changed`.
 
 ### Known false negatives (weakening not flagged suspicious)
 
@@ -323,7 +342,10 @@ unit tests).
   `assert_ne!`, a weaker but still value-dependent condition. These are not judged; they are shown as
   `expected_value_changed` or `assertion_changed` (info) with both versions (pinned by a unit test).
 - Vacuity that needs values or types to see: `assert!(x.len() >= 0)` on an unsigned length,
-  `assert!(v == v.clone())`, a condition that is always true only through a helper or a constant.
+  `assert!(v == v.clone())`, `assert!(x == x)` on a type that is always reflexive, a condition that is
+  always true only through a helper or a constant.
+- Unreachability beyond the recognized forms: `{ return; }` as a nested block, a condition that is false
+  only through a constant (`if DISABLED { .. }`), code after a call that never returns (`exit`, `loop {}`).
 - A test whose checks are credited from ambiguous helpers when the certain count alone also clears IR3 and
   IR4: the ambiguous part is then not reported, because no decision depends on it.
 - Assertions hidden inside macro arguments that do not parse as expressions, or in external crates or
@@ -347,22 +369,25 @@ unit tests).
 - A `#[path]` module or macro-generated test in a changed or selected target makes the verdict
   `inconclusive`, even when the change is harmless.
 
-### Audit note: reflexive comparisons are not universally vacuous
+### Audit note: reflexive comparisons are not vacuous (corrected after the pre-release audit)
 
-Step 4 treats `assert!(x == x)`, `x <= x`, `x >= x`, `assert_eq!(x, x)` and `!(x != x)` as vacuous, by token
-identity alone. That is not sound in Rust, and an independent audit should weigh it:
+Step 4 treated `assert!(x == x)`, `x <= x`, `x >= x`, `assert_eq!(x, x)` and `!(x != x)` as vacuous, by token
+identity alone. That is not sound in Rust:
 
 - **NaN.** For floating-point values `x == x` is false when `x` is NaN, so `assert!(x == x)` is a real
   "not NaN" check (`assert_eq!(x, x)` likewise fails on NaN).
-- **Custom equality.** `PartialEq` and `PartialOrd` are user code; nothing makes them reflexive. The
-  assertion may test the implementation itself, or have side effects.
+- **Custom equality.** `PartialEq` and `PartialOrd` are user code; nothing makes them reflexive.
 - **Side effects and differing values.** Identical tokens need not be identical values:
   `assert_eq!(it.next(), it.next())`, `assert_eq!(rand(), rand())`, `assert!(counter() <= counter())`.
 
-The consequence is a possible **false positive**: replacing a real assertion by one of these is reported as
-`assertions_reduced` (suspicious), and a selected test whose only check is one of them as
-`test_without_assertions`. It cannot cause a false negative. The literal-only patterns (`true`, `!false`,
-`c || true`, `matches!(x, _)`, `assert_ne!` of two different literals) do not have this problem.
+The Step 5 note claimed the only consequence was a possible false positive. The audit disproved that: a real
+check miscounted as vacuous can be **deleted without the count dropping**. In the reproduction, the baseline
+test checked `assert!(r == r)` (not NaN) and one other value; the candidate fixed only the other value, still
+returned NaN, and deleted the check: `evidence_backed`. Reflexive comparisons are now counted as real
+assertions. Only literal patterns stay vacuous: `true`, `!false`, `c || true`, `matches!(x, _)`, `assert_eq!` of
+two identical literals, and `assert_ne!` of two different string, character or boolean literals (numeric
+literals are not judged: `assert_ne!(16, 0x10)` and `assert_ne!(1, 1u8)` always fail). The regression is pinned
+by `removed_nan_self_check_is_a_removed_assertion` (CLI) and unit tests.
 
 ## Step 5: CLI as implemented (under review)
 
@@ -386,7 +411,10 @@ The consequence is a possible **false positive**: replacing a real assertion by 
   selected test *and* an integrity analysis that covered the whole change with nothing suspicious.
 - **Output.** A short summary on standard output: verdict, resolved commits, each selected test's outcome per
   side, integrity status with counts, reasons, findings (suspicious and unchecked first, at most 20), warnings,
-  cleanup leftovers with their removal commands, and the explanation. Each finding's message appears once:
+  cleanup leftovers with their removal commands, and the explanation. All human-readable output (the summary,
+  error messages, cleanup notices) escapes control characters other than newline, and bidirectional
+  formatting characters, as `\u{..}`: it quotes test source, compiler and build-script output, which must
+  not drive the terminal. The JSON report keeps the exact text. Each finding's message appears once:
   the `integrity_finding`/`integrity_incomplete` reasons are summarized as a count that refers to the findings
   list (the JSON report keeps every reason with its full detail). `--json <path>` writes the full report;
   `--json -` writes it to standard output and moves the summary to standard error.
@@ -406,6 +434,17 @@ The consequence is a possible **false positive**: replacing a real assertion by 
 - **Worktree retention.** `--keep-worktrees` keeps both worktrees (still registered and locked) and the build
   output. The cleanup status is `retained`, a `worktrees_retained` warning is added, and each kept path comes
   with its removal command. It does not change the verdict.
+
+### Pre-release audit fixes
+
+The audit of `2da8b2d` found four defects; each reproduction is now a CLI regression test.
+
+| Finding | Before | After |
+|---|---|---|
+| Assertions made unreachable (`if false`, an uncalled closure, `#[cfg(any())]`) still counted | `evidence_backed` | `suspicious` (`assertions_reduced`); closures and other `cfg` alone give `checks_may_not_run` |
+| A path dev-dependency helper crate was gutted (only `tests/` is overlaid) | `evidence_backed` | `inconclusive` (`test_helper_changed`) |
+| A NaN self-check `assert!(r == r)` was deleted | `evidence_backed` | `suspicious` (`assertions_reduced`) |
+| Raw control characters from test source reached the terminal | escape sequences executed | shown as `\u{1b}` |
 
 ### Known limitations after Step 5
 

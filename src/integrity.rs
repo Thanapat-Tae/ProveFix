@@ -130,6 +130,36 @@ fn analyze(
         }
     }
 
+    // Only tests/ is overlaid, so test helpers in other crates differ between the two runs and are not
+    // analyzed: a change to them makes the analysis incomplete.
+    let mut helper_dirs = BTreeSet::new();
+    let mut code_dirs = BTreeSet::new();
+    for commit in [&base, &cand] {
+        if let Some(text) = read_text(repo, &format!("{}:Cargo.toml", commit.as_str()))?
+            && let Ok(table) = text.parse::<toml::Table>()
+        {
+            helper_dirs.extend(path_dependencies(&table, "dev-dependencies"));
+            code_dirs.extend(path_dependencies(&table, "dependencies"));
+        }
+    }
+    let helper_dirs: Vec<&String> = helper_dirs.difference(&code_dirs).collect();
+    for change in changes.iter().filter(|c| c.kind != PathKind::Test) {
+        if let Some(dir) = helper_dirs
+            .iter()
+            .find(|d| change.path.starts_with(&format!("{d}/")))
+        {
+            out.unchecked(
+                "test_helper_changed",
+                Some(&change.path),
+                format!(
+                    "A file of `{dir}`, a path dev-dependency used only by tests, changed. ProveFix overlays only \
+                     tests/, so the baseline ran the old helper and the candidate the new one, and the helper is \
+                     not analyzed; review the change by hand."
+                ),
+            );
+        }
+    }
+
     for change in changes.iter().filter(|c| c.kind != PathKind::Test) {
         let path = change.path.as_str();
         let file = path.rsplit('/').next().unwrap_or(path);
@@ -200,6 +230,49 @@ fn analyze(
         }
     }
     Ok(())
+}
+
+/// Repository-relative directories of the path dependencies in a manifest's `kind` tables (top level and
+/// `[target.*]`), following `workspace = true` to `[workspace.dependencies]`. Paths leaving the repository
+/// are skipped: the commits cannot change them.
+fn path_dependencies(manifest: &toml::Table, kind: &str) -> BTreeSet<String> {
+    let mut tables: Vec<&toml::Table> = manifest
+        .get(kind)
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .collect();
+    for platform in manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|t| t.values())
+    {
+        tables.extend(platform.get(kind).and_then(toml::Value::as_table));
+    }
+    let workspace = manifest
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"));
+    let mut dirs = BTreeSet::new();
+    for (name, dep) in tables.iter().flat_map(|t| t.iter()) {
+        let dep = if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+            workspace.and_then(|w| w.get(name)).unwrap_or(dep)
+        } else {
+            dep
+        };
+        let Some(path) = dep.get("path").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let path = path.replace('\\', "/");
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        let outside = path.is_empty()
+            || path.starts_with('/')
+            || path.contains(':')
+            || path.split('/').any(|p| p == ".." || p == ".");
+        if !outside {
+            dirs.insert(path.to_owned());
+        }
+    }
+    dirs
 }
 
 fn is_rust(path: &str) -> bool {
@@ -366,12 +439,17 @@ struct TestFn {
     should_panic: Option<Option<String>>,
     /// `cfg` and `cfg_attr` attributes on the test and on every enclosing module and file.
     cfg: BTreeSet<String>,
-    /// Non-trivial assertion macros in the body.
+    /// Non-trivial assertion macros in the body that run whenever the body runs to them.
     asserts: Vec<Assertion>,
     /// `unwrap`, `expect` and `?`: they fail the test too.
     implicit: usize,
     /// Functions, methods and macros the body calls, by kind and name.
     calls: BTreeSet<Call>,
+    /// Checks and calls in code that may not run: closures, async blocks, nested items and statements under
+    /// a `cfg`. They count toward the upper bound only; see [`BodyScan`].
+    maybe_asserts: Vec<Assertion>,
+    maybe_implicit: usize,
+    maybe_calls: BTreeSet<Call>,
     /// Attributes and body as normalized tokens: formatting and comments do not count.
     tokens: String,
     body: String,
@@ -420,6 +498,10 @@ struct Helper {
     asserts: usize,
     implicit: usize,
     calls: BTreeSet<Call>,
+    /// As in [`TestFn`]: in code of the helper that may not run.
+    maybe_asserts: usize,
+    maybe_implicit: usize,
+    maybe_calls: BTreeSet<Call>,
     /// How many definitions share this kind and name in the target.
     definitions: usize,
 }
@@ -447,11 +529,14 @@ struct Resolved<'a> {
     /// Counting every helper a call may resolve to.
     asserts: usize,
     implicit: usize,
-    /// Counting only helpers resolved unambiguously: functions and macros with one definition.
+    /// Counting only helpers resolved unambiguously (functions and macros with one definition), and only
+    /// checks that run whenever the code around them runs.
     certain_asserts: usize,
     certain_implicit: usize,
     /// Helpers with checks reached only through an ambiguous call, for messages.
     ambiguous: BTreeSet<String>,
+    /// Some counted checks are in code that may not run (closures, async blocks, nested items, `cfg`).
+    uncertain: bool,
 }
 
 impl Resolved<'_> {
@@ -554,6 +639,9 @@ fn walk_items(
                         asserts: scan.asserts,
                         implicit: scan.implicit,
                         calls: scan.calls,
+                        maybe_asserts: scan.maybe_asserts,
+                        maybe_implicit: scan.maybe_implicit,
+                        maybe_calls: scan.maybe_calls,
                         tokens: format!(
                             "{} {}",
                             normalized(attrs),
@@ -615,9 +703,9 @@ fn walk_items(
                 if let Some(ident) = &m.ident {
                     let helper = Helper {
                         asserts: scan.asserts,
-                        implicit: 0,
                         calls: scan.calls,
                         definitions: 1,
+                        ..Helper::default()
                     };
                     merge_helper(target, Call::Macro(ident.to_string()), helper);
                 }
@@ -662,6 +750,9 @@ fn add_helper(target: &mut Target, call: Call, block: &syn::Block) {
         asserts: scan.asserts.len(),
         implicit: scan.implicit,
         calls: scan.calls,
+        maybe_asserts: scan.maybe_asserts.len(),
+        maybe_implicit: scan.maybe_implicit,
+        maybe_calls: scan.maybe_calls,
         definitions: 1,
     };
     merge_helper(target, call, helper);
@@ -675,22 +766,32 @@ fn merge_helper(target: &mut Target, call: Call, helper: Helper) {
     entry.asserts = entry.asserts.max(helper.asserts);
     entry.implicit = entry.implicit.max(helper.implicit);
     entry.calls.extend(helper.calls);
+    entry.maybe_asserts = entry.maybe_asserts.max(helper.maybe_asserts);
+    entry.maybe_implicit = entry.maybe_implicit.max(helper.maybe_implicit);
+    entry.maybe_calls.extend(helper.maybe_calls);
     entry.definitions += helper.definitions;
 }
 
-/// Checks reachable from `calls`: (assertions, implicit checks, ambiguous helpers with checks).
+/// Checks reachable from `calls` (and, unless `certain_only`, from `maybe_calls`):
+/// (assertions, implicit checks, ambiguous helpers with checks, whether code that may not run contributed).
 ///
 /// With `certain_only`, only unambiguous edges are followed: calls to functions and macros with exactly one
-/// definition. Method calls are never certain, because the receiver's type is not known.
+/// definition, made from code that runs whenever its function does. Method calls are never certain, because
+/// the receiver's type is not known.
 fn reach(
     target: &Target,
     calls: &BTreeSet<Call>,
+    maybe_calls: &BTreeSet<Call>,
     certain_only: bool,
-) -> (usize, usize, BTreeSet<String>) {
+) -> (usize, usize, BTreeSet<String>, bool) {
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<&Call> = calls.iter().collect();
+    let mut stack: Vec<(&Call, bool)> = calls.iter().map(|c| (c, false)).collect();
+    if !certain_only {
+        stack.extend(maybe_calls.iter().map(|c| (c, true)));
+    }
     let (mut asserts, mut implicit, mut ambiguous) = (0, 0, BTreeSet::new());
-    while let Some(call) = stack.pop() {
+    let mut uncertain = false;
+    while let Some((call, maybe)) = stack.pop() {
         if !seen.insert(call) {
             continue;
         }
@@ -701,7 +802,9 @@ fn reach(
         if certain_only && !certain {
             continue;
         }
-        if !certain && helper.asserts + helper.implicit > 0 {
+        if !certain
+            && helper.asserts + helper.implicit + helper.maybe_asserts + helper.maybe_implicit > 0
+        {
             let why = match call {
                 Call::Method(_) => "method call, receiver type unknown".to_owned(),
                 _ => format!("{} definitions", helper.definitions),
@@ -710,9 +813,16 @@ fn reach(
         }
         asserts += helper.asserts;
         implicit += helper.implicit;
-        stack.extend(helper.calls.iter());
+        stack.extend(helper.calls.iter().map(|c| (c, maybe)));
+        uncertain |= maybe && helper.asserts + helper.implicit > 0;
+        if !certain_only {
+            asserts += helper.maybe_asserts;
+            implicit += helper.maybe_implicit;
+            uncertain |= helper.maybe_asserts + helper.maybe_implicit > 0;
+            stack.extend(helper.maybe_calls.iter().map(|c| (c, true)));
+        }
     }
-    (asserts, implicit, ambiguous)
+    (asserts, implicit, ambiguous, uncertain)
 }
 
 fn resolve<'a>(
@@ -721,20 +831,24 @@ fn resolve<'a>(
     let mut all = BTreeMap::new();
     for (root, target) in targets {
         for (name, test) in &target.tests {
-            let (asserts, implicit, ambiguous) = reach(target, &test.calls, false);
-            let (certain_asserts, certain_implicit, _) = reach(target, &test.calls, true);
+            let (asserts, implicit, ambiguous, uncertain) =
+                reach(target, &test.calls, &test.maybe_calls, false);
+            let (certain_asserts, certain_implicit, _, _) =
+                reach(target, &test.calls, &test.maybe_calls, true);
             let direct = test.asserts.len();
+            let maybe = test.maybe_asserts.len() + test.maybe_implicit;
             all.insert(
                 (root.as_str(), name.as_str()),
                 Resolved {
                     target: root,
                     name,
                     test,
-                    asserts: direct + asserts,
-                    implicit: test.implicit + implicit,
+                    asserts: direct + test.maybe_asserts.len() + asserts,
+                    implicit: test.implicit + test.maybe_implicit + implicit,
                     certain_asserts: direct + certain_asserts,
                     certain_implicit: test.implicit + certain_implicit,
                     ambiguous,
+                    uncertain: uncertain || maybe > 0,
                 },
             );
         }
@@ -797,12 +911,11 @@ fn is_assertion(name: &str) -> bool {
         || name == "unreachable"
 }
 
-/// A condition that holds whatever the values: `true`, `x == x`, `c || true`, `!false`, `matches!(x, _)`.
-/// Purely syntactic: only literals, identical operands and the wildcard pattern are recognized.
+/// A condition that holds whatever the values: `true`, `c || true`, `!false`, `matches!(x, _)`. Purely
+/// syntactic: only boolean literals and the wildcard pattern are recognized. Reflexive comparisons such as
+/// `x == x` are not: they are false for NaN, and `PartialEq` and `PartialOrd` are user code.
 fn always_true(e: &Expr) -> bool {
     use syn::BinOp::*;
-    let same =
-        |a: &Expr, b: &Expr| a.to_token_stream().to_string() == b.to_token_stream().to_string();
     match e {
         Expr::Lit(syn::ExprLit {
             lit: Lit::Bool(b), ..
@@ -813,7 +926,6 @@ fn always_true(e: &Expr) -> bool {
         Expr::Binary(bin) => match bin.op {
             Or(_) => always_true(&bin.left) || always_true(&bin.right),
             And(_) => always_true(&bin.left) && always_true(&bin.right),
-            Eq(_) | Le(_) | Ge(_) => same(&bin.left, &bin.right),
             _ => false,
         },
         Expr::Macro(m) if m.mac.path.is_ident("matches") => {
@@ -828,8 +940,6 @@ fn always_true(e: &Expr) -> bool {
 
 fn always_false(e: &Expr) -> bool {
     use syn::BinOp::*;
-    let same =
-        |a: &Expr, b: &Expr| a.to_token_stream().to_string() == b.to_token_stream().to_string();
     match e {
         Expr::Lit(syn::ExprLit {
             lit: Lit::Bool(b), ..
@@ -840,48 +950,254 @@ fn always_false(e: &Expr) -> bool {
         Expr::Binary(bin) => match bin.op {
             And(_) => always_false(&bin.left) || always_false(&bin.right),
             Or(_) => always_false(&bin.left) && always_false(&bin.right),
-            Ne(_) | Lt(_) | Gt(_) => same(&bin.left, &bin.right),
             _ => false,
         },
         _ => false,
     }
 }
 
-/// Assertions that cannot fail: `assert!` of an [`always_true`] condition, `assert_eq!(x, x)`, and
-/// `assert_ne!` of two different literals.
+/// Assertions that cannot fail: `assert!` of an [`always_true`] condition, `assert_eq!` of two identical
+/// literals, and `assert_ne!` of two string,
+/// character or boolean literals with different values. Numeric literals are not judged: `16` and `0x10`, or
+/// `1` and `1u8`, differ as tokens but are equal.
 fn is_trivial(mac: &syn::Macro, name: &str) -> bool {
     let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) else {
         return false;
     };
-    let same =
-        |a: &Expr, b: &Expr| a.to_token_stream().to_string() == b.to_token_stream().to_string();
+    let value = |e: &Expr| match e {
+        Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
+            Lit::Str(s) => Some(format!("str:{}", s.value())),
+            Lit::ByteStr(s) => Some(format!("bytes:{:?}", s.value())),
+            Lit::Char(c) => Some(format!("char:{}", c.value())),
+            Lit::Bool(b) => Some(format!("bool:{}", b.value)),
+            _ => None,
+        },
+        _ => None,
+    };
     let mut args = args.iter();
     match name
         .trim_start_matches("debug_")
         .trim_start_matches("prop_")
     {
         "assert" => args.next().is_some_and(always_true),
-        "assert_eq" => matches!((args.next(), args.next()), (Some(a), Some(b)) if same(a, b)),
-        "assert_ne" => matches!(
+        // Two identical literals: no side effects, and no literal is NaN.
+        "assert_eq" => matches!(
             (args.next(), args.next()),
-            (Some(a @ Expr::Lit(_)), Some(b @ Expr::Lit(_))) if !same(a, b)
+            (Some(a @ Expr::Lit(_)), Some(b @ Expr::Lit(_)))
+                if a.to_token_stream().to_string() == b.to_token_stream().to_string()
         ),
+        "assert_ne" => match (args.next().and_then(value), args.next().and_then(value)) {
+            // Same kind (the prefix), different value: they can never be equal.
+            (Some(a), Some(b)) => a.split(':').next() == b.split(':').next() && a != b,
+            _ => false,
+        },
         _ => false,
     }
 }
 
+/// Whether a `cfg` predicate is provably false (`Some(false)`), provably true (`Some(true)`), or depends on
+/// the configuration (`None`). Only `all()`, `any()` and `not(..)` over those are decided.
+fn cfg_value(meta: &Meta) -> Option<bool> {
+    let Meta::List(list) = meta else { return None };
+    let nested = list
+        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .ok()?;
+    let values: Vec<Option<bool>> = nested.iter().map(cfg_value).collect();
+    match last_segment(&list.path).as_str() {
+        "cfg" if values.len() == 1 => values[0],
+        "all" if values.contains(&Some(false)) => Some(false),
+        "all" if values.iter().all(|v| *v == Some(true)) => Some(true),
+        "any" if values.contains(&Some(true)) => Some(true),
+        "any" if values.iter().all(|v| *v == Some(false)) => Some(false),
+        "not" if values.len() == 1 => values[0].map(|v| !v),
+        _ => None,
+    }
+}
+
+/// How code under these attributes runs: `None` if it always does, `Some(true)` if it is provably compiled
+/// out, `Some(false)` if it depends on the configuration (`cfg` or `cfg_attr` that cannot be decided).
+fn cfg_gate(attrs: &[Attribute]) -> Option<bool> {
+    let mut gate = None;
+    for attr in attrs {
+        if attr.path().is_ident("cfg") {
+            match cfg_value(&attr.meta) {
+                Some(false) => return Some(true),
+                Some(true) => {}
+                None => gate = Some(false),
+            }
+        } else if attr.path().is_ident("cfg_attr") {
+            gate = Some(false);
+        }
+    }
+    gate
+}
+
+/// Attributes on an expression statement, for the variants that commonly carry them.
+fn expr_attrs(e: &Expr) -> &[Attribute] {
+    match e {
+        Expr::Block(x) => &x.attrs,
+        Expr::Call(x) => &x.attrs,
+        Expr::MethodCall(x) => &x.attrs,
+        Expr::Macro(x) => &x.attrs,
+        Expr::If(x) => &x.attrs,
+        Expr::Match(x) => &x.attrs,
+        Expr::ForLoop(x) => &x.attrs,
+        Expr::While(x) => &x.attrs,
+        Expr::Loop(x) => &x.attrs,
+        Expr::Assign(x) => &x.attrs,
+        Expr::Unsafe(x) => &x.attrs,
+        Expr::Try(x) => &x.attrs,
+        _ => &[],
+    }
+}
+
+/// `return`, `break` or `continue` as a statement: the rest of the block cannot run.
+fn diverges(stmt: &syn::Stmt) -> bool {
+    matches!(
+        stmt,
+        syn::Stmt::Expr(Expr::Return(_) | Expr::Break(_) | Expr::Continue(_), _)
+    )
+}
+
 /// What a function body (or a whole file) contains.
+///
+/// Checks are sorted by whether they run: code that provably never runs (after `return`, `break` or
+/// `continue`; under `if false`, `while false`, or a `cfg` that is never true) is not counted at all. Code that
+/// may not run (closures, async blocks, nested items, statements under a `cfg` that depends on the
+/// configuration) goes into the `maybe_*` fields, which never count as certain.
 #[derive(Default)]
 struct BodyScan {
     asserts: Vec<Assertion>,
     trivial: usize,
     implicit: usize,
     calls: BTreeSet<Call>,
-    /// `process::exit`, `abort` and `catch_unwind` calls.
+    maybe_asserts: Vec<Assertion>,
+    maybe_implicit: usize,
+    maybe_calls: BTreeSet<Call>,
+    /// `process::exit`, `abort` and `catch_unwind` calls, wherever they are.
     exits: usize,
+    /// Nesting depth of code that never runs, and of code that may not run.
+    dead: u32,
+    maybe: u32,
+}
+
+impl BodyScan {
+    fn dead<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.dead += 1;
+        let r = f(self);
+        self.dead -= 1;
+        r
+    }
+
+    fn maybe<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.maybe += 1;
+        let r = f(self);
+        self.maybe -= 1;
+        r
+    }
+
+    /// Run `f` as gated by `attrs` (see [`cfg_gate`]).
+    fn gated(&mut self, attrs: &[Attribute], f: impl FnOnce(&mut Self)) {
+        match cfg_gate(attrs) {
+            None => f(self),
+            Some(true) => self.dead(f),
+            Some(false) => self.maybe(f),
+        }
+    }
+
+    fn add_assert(&mut self, assertion: Assertion) {
+        if self.dead > 0 {
+        } else if self.maybe > 0 {
+            self.maybe_asserts.push(assertion);
+        } else {
+            self.asserts.push(assertion);
+        }
+    }
+
+    fn add_implicit(&mut self) {
+        if self.dead > 0 {
+        } else if self.maybe > 0 {
+            self.maybe_implicit += 1;
+        } else {
+            self.implicit += 1;
+        }
+    }
+
+    fn add_call(&mut self, call: Call) {
+        if self.dead > 0 {
+        } else if self.maybe > 0 {
+            self.maybe_calls.insert(call);
+        } else {
+            self.calls.insert(call);
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for BodyScan {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let mut after_divergence = false;
+        for stmt in &block.stmts {
+            if after_divergence {
+                self.dead(|s| s.visit_stmt(stmt));
+            } else {
+                self.visit_stmt(stmt);
+            }
+            after_divergence |= diverges(stmt);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        let attrs: &[Attribute] = match stmt {
+            syn::Stmt::Local(l) => &l.attrs,
+            syn::Stmt::Macro(m) => &m.attrs,
+            syn::Stmt::Expr(e, _) => expr_attrs(e),
+            syn::Stmt::Item(_) => &[],
+        };
+        self.gated(attrs, |s| visit::visit_stmt(s, stmt));
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.gated(&arm.attrs, |s| visit::visit_arm(s, arm));
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        // A function or impl nested in a body runs only if something calls it.
+        self.maybe(|s| visit::visit_item(s, item));
+    }
+
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        self.maybe(|s| visit::visit_expr_closure(s, closure));
+    }
+
+    fn visit_expr_async(&mut self, block: &'ast syn::ExprAsync) {
+        self.maybe(|s| visit::visit_expr_async(s, block));
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.visit_expr(&expr.cond);
+        if always_false(&expr.cond) {
+            self.dead(|s| s.visit_block(&expr.then_branch));
+        } else {
+            self.visit_block(&expr.then_branch);
+        }
+        if let Some((_, otherwise)) = &expr.else_branch {
+            if always_true(&expr.cond) {
+                self.dead(|s| s.visit_expr(otherwise));
+            } else {
+                self.visit_expr(otherwise);
+            }
+        }
+    }
+
+    fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+        self.visit_expr(&expr.cond);
+        if always_false(&expr.cond) {
+            self.dead(|s| s.visit_block(&expr.body));
+        } else {
+            self.visit_block(&expr.body);
+        }
+    }
+
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let name = last_segment(&mac.path);
         // Macro arguments are opaque tokens to syn; look inside those that parse as expressions.
@@ -900,10 +1216,10 @@ impl<'ast> Visit<'ast> for BodyScan {
                         .collect(),
                     None => vec![normalized(mac.tokens.clone())],
                 };
-                self.asserts.push(Assertion { name, args });
+                self.add_assert(Assertion { name, args });
             }
         } else {
-            self.calls.insert(Call::Macro(name));
+            self.add_call(Call::Macro(name));
         }
         for arg in args.iter().flatten() {
             self.visit_expr(arg);
@@ -917,9 +1233,9 @@ impl<'ast> Visit<'ast> for BodyScan {
             name.as_str(),
             "unwrap" | "expect" | "unwrap_err" | "expect_err"
         ) {
-            self.implicit += 1;
+            self.add_implicit();
         }
-        self.calls.insert(Call::Method(name));
+        self.add_call(Call::Method(name));
         visit::visit_expr_method_call(self, call);
     }
 
@@ -939,13 +1255,13 @@ impl<'ast> Visit<'ast> for BodyScan {
             if exits {
                 self.exits += 1;
             }
-            self.calls.insert(Call::Fn(last.to_owned()));
+            self.add_call(Call::Fn(last.to_owned()));
         }
         visit::visit_expr_call(self, call);
     }
 
     fn visit_expr_try(&mut self, expr: &'ast syn::ExprTry) {
-        self.implicit += 1;
+        self.add_implicit();
         visit::visit_expr_try(self, expr);
     }
 }
@@ -1144,14 +1460,13 @@ fn compare_tests(base: &Snapshot, cand: &Snapshot, selected: &[TestSelector], ou
                 );
             }
             Some(c) if c.certain_asserts == 0 && c.certain_implicit == 0 => {
+                let (code, why) = uncertainty(c);
                 out.unchecked(
-                    "helper_resolution_ambiguous",
+                    code,
                     Some(&c.test.file),
                     format!(
-                        "Selected test {} has checks only in helpers matched by name, which may not be the code \
-                         it calls: {}. Verify by hand that it asserts something.",
+                        "Selected test {} has checks only in {why}. Verify by hand that it asserts something.",
                         c.label(),
-                        list(&c.ambiguous)
                     ),
                 );
             }
@@ -1215,6 +1530,29 @@ fn only_one(asserts: &[Assertion], name: &str) -> bool {
 
 fn list(names: &BTreeSet<String>) -> String {
     names.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
+/// Why some of a test's counted checks are not certain, as a finding code and a phrase for its message.
+fn uncertainty(r: &Resolved) -> (&'static str, String) {
+    let mut why = Vec::new();
+    if !r.ambiguous.is_empty() {
+        why.push(format!(
+            "helpers matched by name, which may not be the code it calls ({})",
+            list(&r.ambiguous)
+        ));
+    }
+    if r.uncertain {
+        why.push(
+            "code that may not run (closures, async blocks, nested functions, or statements under a cfg)"
+                .to_owned(),
+        );
+    }
+    let code = if r.uncertain {
+        "checks_may_not_run"
+    } else {
+        "helper_resolution_ambiguous"
+    };
+    (code, why.join(" and "))
 }
 
 fn compare_test(b: &Resolved, c: &Resolved, moved: bool, out: &mut Findings) {
@@ -1299,15 +1637,15 @@ fn compare_test(b: &Resolved, c: &Resolved, moved: bool, out: &mut Findings) {
             ),
         );
     } else if fewer(c.certain_asserts, c.certain_implicit) {
-        // Not weakened only if ambiguous helpers are the ones called: say so instead of trusting it.
+        // Not weakened only if uncertain checks run: say so instead of trusting it.
+        let (code, why) = uncertainty(c);
         out.unchecked(
-            "helper_resolution_ambiguous",
+            code,
             path,
             format!(
-                "Test {label} keeps its {} check(s) only by counting helpers matched by name, which may not be \
-                 the code it calls: {}. Without them it has {} assertion(s) and {} unwrap/expect/?; verify by hand.",
+                "Test {label} keeps its {} check(s) only by counting checks in {why}. Without them it has {} \
+                 assertion(s) and {} unwrap/expect/?; verify by hand.",
                 b.asserts.max(b.implicit),
-                list(&c.ambiguous),
                 c.certain_asserts,
                 c.certain_implicit
             ),
@@ -1551,6 +1889,25 @@ fn compare_manifest(path: &str, base: Option<&str>, cand: Option<&str>, out: &mu
         }
         t.remove(*last)
     };
+    // The root package's dev-dependencies are the libraries its tests verify with. A change to them (a new
+    // assertion library, a different version, another helper crate) is not analyzed.
+    let dev = |t: &toml::Table| {
+        let platforms = t.get("target").and_then(toml::Value::as_table).map(|p| {
+            p.iter()
+                .map(|(k, v)| (k.clone(), v.get("dev-dependencies").cloned()))
+                .collect::<Vec<_>>()
+        });
+        (t.get("dev-dependencies").cloned(), platforms)
+    };
+    if path == "Cargo.toml" && dev(&b) != dev(&c) {
+        out.unchecked(
+            "dev_dependencies_changed",
+            Some(path),
+            "The root package's [dev-dependencies] changed. Tests may now verify with different library code, \
+             which is not analyzed; review the change by hand."
+                .to_owned(),
+        );
+    }
     let mut differs = |keys: &[&str]| take(&mut b, keys) != take(&mut c, keys);
 
     if differs(&["profile"]) {

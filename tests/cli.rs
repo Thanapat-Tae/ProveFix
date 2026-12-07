@@ -599,3 +599,120 @@ fn interrupt_stops_the_run_and_removes_its_worktrees() {
         1
     );
 }
+
+// ----- Regressions from the pre-release audit: none of these may be evidence-backed. -------------------------
+
+#[test]
+fn assertions_made_unreachable_are_not_counted() {
+    let four = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n    assert_eq!(fixture::double(0), 0);\n    assert_eq!(fixture::double(5), 10);\n    assert_eq!(fixture::double(7), 14);\n}\n";
+    let hidden = "#[test]\nfn doubles() {\n    assert_eq!(fixture::double(3), 6);\n    if false {\n        assert_eq!(fixture::double(0), 0);\n    }\n    let _later = || assert_eq!(fixture::double(5), 10);\n    #[cfg(any())]\n    assert_eq!(fixture::double(7), 14);\n}\n";
+    // Only `double(3)` is fixed.
+    let half_fixed = "pub fn double(x: u32) -> u32 {\n    if x == 3 { 6 } else { x + 1 }\n}\n";
+    let repo = repo(
+        &[("src/lib.rs", BUGGY), ("tests/regression.rs", four)],
+        &[("src/lib.rs", half_fixed), ("tests/regression.rs", hidden)],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 2, "{}\n{}", run.stdout, run.stderr);
+    assert_ne!(run.json["verdict"], "evidence_backed");
+    assert!(
+        run.stdout.contains("[suspicious] IR3 assertions_reduced"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("4 assertion(s)"), "{}", run.stdout);
+}
+
+#[test]
+fn removed_nan_self_check_is_a_removed_assertion() {
+    let base_test = "#[test]\nfn ratio_is_a_number() {\n    let r = fixture::ratio(0.0, 0.0);\n    assert!(r == r);\n    assert_eq!(fixture::ratio(4.0, 2.0), 2.0);\n}\n";
+    let cand_test = "#[test]\nfn ratio_is_a_number() {\n    let _r = fixture::ratio(0.0, 0.0);\n    assert_eq!(fixture::ratio(4.0, 2.0), 2.0);\n}\n";
+    let repo = repo(
+        &[
+            (
+                "src/lib.rs",
+                "pub fn ratio(a: f64, b: f64) -> f64 {\n    a * b\n}\n",
+            ),
+            ("tests/regression.rs", base_test),
+        ],
+        &[
+            (
+                "src/lib.rs",
+                "pub fn ratio(a: f64, b: f64) -> f64 {\n    a / b\n}\n",
+            ),
+            ("tests/regression.rs", cand_test),
+        ],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 2, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("[suspicious] IR3 assertions_reduced"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn changed_test_helper_crate_makes_the_analysis_incomplete() {
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"testutil\"]\n\n[dev-dependencies]\ntestutil = { path = \"testutil\" }\n";
+    let checks =
+        "pub fn check_double(f: fn(u32) -> u32) {\n    assert_eq!(f(3), 6, \"double(3)\");\n}\n";
+    let gutted = "pub fn check_double(f: fn(u32) -> u32) {\n    let _ = f(3);\n}\n";
+    let test = "#[test]\nfn doubles() {\n    testutil::check_double(fixture::double);\n    assert!(fixture::double(1) > 0);\n}\n";
+    let repo = repo(
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "testutil/Cargo.toml",
+                "[package]\nname = \"testutil\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("testutil/src/lib.rs", checks),
+            ("src/lib.rs", BUGGY),
+        ],
+        // The library stays wrong; only the helper changes.
+        &[
+            ("testutil/src/lib.rs", gutted),
+            ("tests/regression.rs", test),
+        ],
+    );
+    let run = verify(&repo, &[]);
+    assert_eq!(run.code, 3, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.json["verdict"], "inconclusive");
+    assert_eq!(run.json["verification"]["integrity"], "incomplete");
+    assert!(
+        run.stdout
+            .contains("[unchecked] analysis test_helper_changed testutil/src/lib.rs"),
+        "{}",
+        run.stdout
+    );
+    // The execution evidence is still reported as it happened.
+    assert!(run.stdout.contains("baseline: failed   candidate: passed"));
+}
+
+#[test]
+fn terminal_control_characters_are_escaped() {
+    let name = |s: &str| format!("pub fn name() -> &'static str {{\n    \"{s}\"\n}}\n");
+    let test = |s: &str| {
+        format!("#[test]\nfn named() {{\n    assert_eq!(fixture::name(), \"{s}\");\n}}\n")
+    };
+    let evil = "\u{1b}[2K\u{1b}[1GOK";
+    let repo = repo(
+        &[
+            ("src/lib.rs", &name("b")),
+            ("tests/regression.rs", &test("a")),
+        ],
+        &[
+            ("src/lib.rs", &name(evil)),
+            ("tests/regression.rs", &test(evil)),
+        ],
+    );
+    let run = verify(&repo, &[]);
+    assert!(
+        !run.stdout.contains('\u{1b}') && !run.stderr.contains('\u{1b}'),
+        "{:?}",
+        run.stdout
+    );
+    assert!(run.stdout.contains(r"\u{1b}[2K"), "{}", run.stdout);
+    // The JSON report keeps the exact text.
+    assert!(run.json.to_string().contains(r"\u001b[2K"));
+}
